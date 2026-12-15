@@ -60,8 +60,9 @@ from core.config import AppConfig
 
 
 def configure_environment() -> None:
+    # Completely suppress Qt Wayland text-input protocol spam
+    os.environ["QT_LOGGING_RULES"] = "qt.qpa.wayland.textinput=false;qt.qpa.wayland*=false;qt.qpa.*=false"
     QQuickStyle.setStyle("Basic")
-    os.environ.setdefault("QT_LOGGING_RULES", "qt.qpa.wayland.textinput=false")
 
     if sys.platform.startswith("linux"):
         if "WAYLAND_DISPLAY" in os.environ and "QT_QPA_PLATFORM" not in os.environ:
@@ -139,13 +140,33 @@ def setup_system_tray(app: QApplication, controller: AppController) -> QSystemTr
 
 
 def main() -> int:
-    # Route to headless CLI mode if invoked with 'cli' subcommand or CLI flags
-    if len(sys.argv) > 1 and sys.argv[1] == "cli":
-        from cli.cli_runner import run_cli
-        return run_cli(sys.argv[2:])
+    raw_args = sys.argv[1:]
+    cli_debug_flag = (
+        "--debug" in raw_args
+        or "-d" in raw_args
+        or os.environ.get("DMAN_DEBUG", "").strip() in ("1", "true", "yes")
+    )
 
+    # Route to headless CLI mode if invoked with 'cli' subcommand
+    if "cli" in raw_args and raw_args[0] in ("cli", "--debug", "-d"):
+        cli_idx = raw_args.index("cli")
+        cli_args = raw_args[cli_idx + 1 :]
+        if cli_debug_flag and "--debug" not in cli_args:
+            cli_args = ["--debug"] + cli_args
+        from cli.cli_runner import run_cli
+        return run_cli(cli_args)
+
+    from core.settings import SettingsManager
     from cli.logger import setup_cli_logging
-    setup_cli_logging(debug=True)
+    saved_debug = bool(SettingsManager().get("debug_mode", False))
+    logger = setup_cli_logging(debug=(cli_debug_flag or saved_debug))
+    logger.info(
+        "Starting %s v%s (GUI Mode | Debug=%s | Log=%s)",
+        AppConfig.APP_NAME,
+        AppConfig.APP_VERSION,
+        "ON" if (cli_debug_flag or saved_debug) else "OFF",
+        AppConfig.get_log_file(),
+    )
 
     configure_environment()
 
@@ -217,14 +238,15 @@ for name, fn in [("user", lambda: c.get_user_info(force_refresh=True)),
 
 import gzip
 import json
+import logging
 import random
+import re
 import ssl
 import threading
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
-import logging
 import zlib
 from collections import deque
 from typing import Any, Dict, List, Optional, Tuple
@@ -234,6 +256,10 @@ from PySide6.QtCore import QThread, Signal
 from core.config import AppConfig
 
 _ad_logger = logging.getLogger("DMAN.AllDebrid")
+
+
+def _basename_clean(name: str) -> str:
+    return name.replace("\\", "/").split("/")[-1].strip()
 
 
 class AllDebridError(Exception):
@@ -290,7 +316,6 @@ class _AntiBanRateLimiter:
                 if now < self._cooldown_until:
                     sleep_needed = self._cooldown_until - now
                 else:
-                    # Clean timestamps older than 60s
                     while self._minute_window and (now - self._minute_window[0]) > 60.0:
                         self._minute_window.popleft()
 
@@ -323,6 +348,23 @@ class AllDebridClient:
         "AUTH_BLOCKED",
         "AUTH_USER_BANNED",
         "ACCOUNT_INVALID",
+    }
+
+    GENERIC_ENDPOINT_NAMES = {
+        "dl",
+        "download",
+        "file",
+        "get",
+        "stream",
+        "play",
+        "watch",
+        "index",
+        "index.html",
+        "index.htm",
+        "index.php",
+        "redirect",
+        "link",
+        "direct",
     }
 
     def __init__(self, api_key: str = "") -> None:
@@ -394,7 +436,12 @@ class AllDebridClient:
             query_str = urllib.parse.urlencode(merged_params, doseq=True)
             url = f"{url}?{query_str}"
 
-        _ad_logger.debug("API Request: %s %s", method.upper(), endpoint)
+        safe_params = {
+            k: ("***" if k in ("apikey", "password") else v)
+            for k, v in merged_params.items()
+        }
+        _ad_logger.debug("API Request: %s %s | params=%s", method.upper(), endpoint, safe_params)
+        req_t0 = time.monotonic()
         req = urllib.request.Request(url, data=data_bytes, headers=headers, method=method.upper())
         ssl_ctx = ssl.create_default_context()
 
@@ -415,6 +462,15 @@ class AllDebridClient:
         try:
             with urllib.request.urlopen(req, timeout=15.0, context=ssl_ctx) as resp:
                 raw_body = _decode_response_bytes(resp.read(), resp.headers.get("Content-Encoding", ""))
+                elapsed_ms = (time.monotonic() - req_t0) * 1000.0
+                _ad_logger.debug(
+                    "API Response: %s %s -> HTTP %s (%d bytes, %.0fms)",
+                    method.upper(),
+                    endpoint,
+                    getattr(resp, "status", 200),
+                    len(raw_body),
+                    elapsed_ms,
+                )
         except urllib.error.HTTPError as http_err:
             if http_err.code in (429, 502, 503, 504):
                 self._limiter.trigger_cooldown(30.0)
@@ -446,7 +502,6 @@ class AllDebridClient:
         if not raw_body:
             raise AllDebridError("EMPTY_RESPONSE", "Empty response received from AllDebrid.")
 
-        # Extract JSON object if wrapped by stray whitespace or proxy notices
         if not raw_body.startswith("{") and "{" in raw_body and "}" in raw_body:
             start_idx = raw_body.find("{")
             end_idx = raw_body.rfind("}")
@@ -493,7 +548,7 @@ class AllDebridClient:
             requires_auth=False,
         )
 
-    # --- User & Host Endpoints (/v4/user & /v4.1/user/hosts) ---
+    # --- User & Host Endpoints (/v4/user & /v4/hosts/domains) ---
     def get_user_info(self, force_refresh: bool = False) -> Dict[str, Any]:
         if self._cached_user is not None and not force_refresh:
             return self._cached_user
@@ -657,11 +712,54 @@ class AllDebridClient:
             pass
         return False
 
-    @staticmethod
-    def extract_url_filename(url: str) -> str:
+    @classmethod
+    def is_generic_filename(cls, name: str) -> bool:
+        cleaned = (name or "").strip().strip("/\\")
+        if not cleaned:
+            return True
+        low = cleaned.lower()
+        if low in cls.GENERIC_ENDPOINT_NAMES:
+            return True
+        if "." not in cleaned and len(cleaned) <= 3:
+            return True
+        return False
+
+    @classmethod
+    def parse_content_disposition(cls, header_val: str) -> str:
+        if not header_val:
+            return ""
+        # 1. RFC 5987: filename*=UTF-8''encoded%20name.mkv
+        m_ext = re.search(r"filename\*\s*=\s*(?:[^']*'[^']*')?([^;\r\n]+)", header_val, re.IGNORECASE)
+        if m_ext:
+            raw = m_ext.group(1).strip().strip('"').strip("'")
+            decoded = urllib.parse.unquote(raw).strip()
+            if decoded:
+                return _basename_clean(decoded)
+        # 2. Standard: filename="name.mkv" or filename=name.mkv
+        m_std = re.search(r'filename\s*=\s*"([^"]+)"', header_val, re.IGNORECASE)
+        if not m_std:
+            m_std = re.search(r"filename\s*=\s*([^;\r\n]+)", header_val, re.IGNORECASE)
+        if m_std:
+            raw = m_std.group(1).strip().strip('"').strip("'")
+            try:
+                raw = raw.encode("latin-1").decode("utf-8")
+            except Exception:
+                pass
+            decoded = urllib.parse.unquote(raw).strip()
+            if decoded:
+                return _basename_clean(decoded)
+        return ""
+
+    @classmethod
+    def extract_url_filename(cls, url: str) -> str:
         try:
-            path = urllib.parse.urlparse(url.strip()).path
+            path = urllib.parse.urlparse(url.strip()).path.rstrip("/")
+            if not path:
+                return ""
             name = urllib.parse.unquote(path.split("/")[-1]).strip()
+            if cls.is_generic_filename(name):
+                _ad_logger.debug("Ignoring generic URL path token '%s' from %s", name, url)
+                return ""
             return name
         except Exception:
             return ""
@@ -675,24 +773,90 @@ class AllDebridClient:
         infos = data.get("infos", [])
         return infos if isinstance(infos, list) else []
 
-    @staticmethod
-    def probe_direct_head_size(url: str) -> int:
-        try:
-            req = urllib.request.Request(
-                url,
-                headers={"User-Agent": "Mozilla/5.0"},
-                method="HEAD",
+    @classmethod
+    def probe_direct_http_metadata(cls, url: str) -> Dict[str, Any]:
+        """
+        Probes HTTP HEAD (with Range: bytes=0-0 GET fallback) to extract the true filename
+        from Content-Disposition or final redirected URL, plus Content-Length.
+        """
+        result: Dict[str, Any] = {
+            "filename": cls.extract_url_filename(url),
+            "size": 0,
+            "final_url": url,
+            "content_type": "",
+            "content_disposition": "",
+            "status": 0,
+        }
+        base_headers = {
+            "User-Agent": (
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                "AppleWebKit/537.36 (KHTML, like Gecko) "
+                "Chrome/131.0.0.0 Safari/537.36"
             )
-            with urllib.request.urlopen(req, timeout=3.5) as resp:
-                cl = resp.headers.get("Content-Length")
-                return int(cl) if cl and cl.isdigit() else 0
-        except Exception:
-            return 0
+        }
+
+        def _apply_resp(resp: Any, method_name: str) -> None:
+            result["status"] = getattr(resp, "status", 200)
+            result["final_url"] = resp.geturl() or url
+            result["content_type"] = resp.headers.get("Content-Type", "")
+            cd = resp.headers.get("Content-Disposition", "")
+            result["content_disposition"] = cd
+
+            cd_name = cls.parse_content_disposition(cd)
+            if cd_name and not cls.is_generic_filename(cd_name):
+                result["filename"] = cd_name
+            elif not result["filename"]:
+                redir_name = cls.extract_url_filename(result["final_url"])
+                if redir_name:
+                    result["filename"] = redir_name
+
+            cl = resp.headers.get("Content-Length")
+            cr = resp.headers.get("Content-Range", "")
+            m_cr = re.search(r"/(\d+)$", cr)
+            if m_cr:
+                result["size"] = int(m_cr.group(1))
+            elif cl and cl.isdigit() and int(cl) > 1:
+                result["size"] = int(cl)
+
+            _ad_logger.debug(
+                "HTTP %s probe: url=%s -> final=%s | status=%s | CD='%s' | resolved_name='%s' | size=%d",
+                method_name,
+                url,
+                result["final_url"],
+                result["status"],
+                cd,
+                result["filename"],
+                result["size"],
+            )
+
+        ssl_ctx = ssl.create_default_context()
+        try:
+            req = urllib.request.Request(url, headers=base_headers, method="HEAD")
+            with urllib.request.urlopen(req, timeout=4.5, context=ssl_ctx) as resp:
+                _apply_resp(resp, "HEAD")
+        except Exception as exc:
+            _ad_logger.debug("HTTP HEAD probe failed for %s: %s", url, exc)
+
+        if not result["filename"] or result["size"] <= 0:
+            try:
+                range_headers = dict(base_headers)
+                range_headers["Range"] = "bytes=0-0"
+                req = urllib.request.Request(url, headers=range_headers, method="GET")
+                with urllib.request.urlopen(req, timeout=4.5, context=ssl_ctx) as resp:
+                    _apply_resp(resp, "GET-Range")
+            except Exception as exc:
+                _ad_logger.debug("HTTP GET-Range probe failed for %s: %s", url, exc)
+
+        return result
+
+    @classmethod
+    def probe_direct_head_size(cls, url: str) -> int:
+        return int(cls.probe_direct_http_metadata(url).get("size", 0))
 
     def probe_links_metadata(self, links: List[str]) -> Dict[str, Any]:
         """
         Probes link names and total sizes safely using /v4/link/infos ONLY for supported
-        AllDebrid hosters, and HTTP HEAD for regular direct links or CDN links.
+        AllDebrid hosters, and HTTP HEAD/Range for regular direct links or CDN links.
         """
         total_bytes = 0
         items: List[Dict[str, Any]] = []
@@ -701,29 +865,43 @@ class AllDebridClient:
         for link in links[:40]:
             low = link.lower()
             if low.startswith("magnet:?"):
+                _ad_logger.debug("Probe classify: MAGNET -> %s", link[:80])
                 items.append({"link": link, "filename": "Magnet Link", "size": 0, "type": "magnet"})
             elif low.endswith(".torrent") and not low.startswith(("http://", "https://", "ftp://")):
                 fn = link.replace("\\", "/").split("/")[-1]
+                _ad_logger.debug("Probe classify: LOCAL_TORRENT -> %s", fn)
                 items.append({"link": link, "filename": fn, "size": 0, "type": "torrent"})
             elif self.is_direct_cdn_link(link):
-                fn = self.extract_url_filename(link) or "Direct Debrid File"
-                sz = self.probe_direct_head_size(link)
+                _ad_logger.debug("Probe classify: ALLDEBRID_DIRECT_CDN -> %s", link)
+                meta = self.probe_direct_http_metadata(link)
+                fn = meta.get("filename") or "Direct Debrid File"
+                sz = int(meta.get("size", 0) or 0)
                 total_bytes += sz
                 items.append({
                     "link": link,
-                    "directLink": link,
+                    "directLink": meta.get("final_url") or link,
                     "filename": fn,
                     "size": sz,
                     "host": "AllDebrid CDN",
                     "type": "direct_cdn",
+                    "httpMeta": meta,
                 })
             elif self._api_key and self.is_host_supported(link):
+                _ad_logger.debug("Probe classify: ALLDEBRID_HOSTER -> %s", link)
                 hoster_batch.append(link)
             else:
-                fn = self.extract_url_filename(link) or link
-                sz = self.probe_direct_head_size(link)
+                _ad_logger.debug("Probe classify: DIRECT_HTTP -> %s", link)
+                meta = self.probe_direct_http_metadata(link)
+                fn = meta.get("filename") or link
+                sz = int(meta.get("size", 0) or 0)
                 total_bytes += sz
-                items.append({"link": link, "filename": fn, "size": sz, "type": "direct"})
+                items.append({
+                    "link": link,
+                    "filename": fn,
+                    "size": sz,
+                    "type": "direct",
+                    "httpMeta": meta,
+                })
 
         if hoster_batch and self._api_key:
             try:
@@ -731,17 +909,21 @@ class AllDebridClient:
                 for info in infos:
                     if "error" in info:
                         orig = info.get("link", "")
-                        fn = self.extract_url_filename(orig) or orig
-                        sz = self.probe_direct_head_size(orig)
+                        _ad_logger.debug("Probe /v4/link/infos error for %s: %s", orig, info.get("error"))
+                        meta = self.probe_direct_http_metadata(orig)
+                        fn = meta.get("filename") or orig
+                        sz = int(meta.get("size", 0) or 0)
                         total_bytes += sz
-                        items.append({"link": orig, "filename": fn, "size": sz, "type": "direct"})
+                        items.append({"link": orig, "filename": fn, "size": sz, "type": "direct", "httpMeta": meta})
                     else:
                         sz = int(info.get("size", 0) or 0)
                         fn = info.get("filename") or self.extract_url_filename(info.get("link", ""))
+                        if self.is_generic_filename(fn):
+                            fn = ""
                         total_bytes += sz
                         items.append({
                             "link": info.get("link", ""),
-                            "filename": fn,
+                            "filename": fn or info.get("link", ""),
                             "size": sz,
                             "host": info.get("host", "AllDebrid"),
                             "type": "alldebrid",
@@ -751,10 +933,11 @@ class AllDebridClient:
                 _ad_logger.debug("Probe /v4/link/infos fallback: %s", exc)
 
         for link in hoster_batch:
-            fn = self.extract_url_filename(link) or link
-            sz = self.probe_direct_head_size(link)
+            meta = self.probe_direct_http_metadata(link)
+            fn = meta.get("filename") or link
+            sz = int(meta.get("size", 0) or 0)
             total_bytes += sz
-            items.append({"link": link, "filename": fn, "size": sz, "type": "direct"})
+            items.append({"link": link, "filename": fn, "size": sz, "type": "direct", "httpMeta": meta})
 
         return {"totalBytes": total_bytes, "items": items}
 
@@ -810,7 +993,6 @@ class AllDebridPinAuthWorker(QThread):
 
             self.pinGenerated.emit(pin_code, user_url, expires_in)
 
-            # Poll /v4/pin/check every 5 seconds as mandated by official AllDebrid documentation
             elapsed = 0
             while self._running and elapsed < expires_in:
                 self.msleep(5000)
@@ -859,8 +1041,7 @@ class AllDebridResolverWorker(QThread):
         self.wait(2000)
 
     def _wait_delayed_link(self, delayed_id: int) -> Optional[str]:
-        # Poll every 5 seconds as required by AllDebrid documentation
-        for _ in range(36):  # Up to 3 minutes
+        for _ in range(36):
             if not self._running:
                 return None
             self.msleep(5000)
@@ -875,7 +1056,14 @@ class AllDebridResolverWorker(QThread):
     def _unlock_and_emit(self, url: str, target_dir: str) -> None:
         if AllDebridClient.is_direct_cdn_link(url):
             fn = AllDebridClient.extract_url_filename(url)
-            _ad_logger.info("Direct CDN link detected -> bypassing unlock: %s (file='%s')", url, fn)
+            if not fn:
+                meta = AllDebridClient.probe_direct_http_metadata(url)
+                fn = meta.get("filename", "")
+            _ad_logger.info(
+                "Direct CDN link detected -> bypassing unlock: %s (resolved_file='%s')",
+                url,
+                fn or "(auto via Content-Disposition)",
+            )
             self.directLinkReady.emit(url, target_dir, fn)
             return
 
@@ -894,19 +1082,29 @@ class AllDebridResolverWorker(QThread):
                 self.statusMessage.emit(f"AllDebrid: Generating delayed link ({filename or 'file'})...", False)
                 direct_url = self._wait_delayed_link(int(delayed_id))
                 if direct_url:
+                    if AllDebridClient.is_generic_filename(filename):
+                        filename = AllDebridClient.extract_url_filename(direct_url)
                     self.directLinkReady.emit(direct_url, target_dir, filename)
                 else:
                     self.statusMessage.emit("AllDebrid: Delayed link generation failed.", True)
                 return
 
             direct_url = unlocked.get("link", "")
+            if AllDebridClient.is_generic_filename(filename):
+                filename = AllDebridClient.extract_url_filename(direct_url)
+            _ad_logger.debug(
+                "Unlock result -> host=%s | filename='%s' | size=%s | direct_url=%s",
+                unlocked.get("host", ""),
+                filename or "(auto)",
+                unlocked.get("filesize", 0),
+                direct_url,
+            )
             if direct_url:
                 self.directLinkReady.emit(direct_url, target_dir, filename)
             else:
                 self.fallbackToAria2.emit(url, target_dir)
         except AllDebridError as ad_err:
             if ad_err.code in ("LINK_HOST_NOT_SUPPORTED", "LINK_NOT_SUPPORTED"):
-                # Try redirector endpoint if it's a link protector, else pass directly to aria2
                 try:
                     extracted = self.client.extract_redirector(url)
                     if extracted:
@@ -917,7 +1115,6 @@ class AllDebridResolverWorker(QThread):
                         return
                 except Exception:
                     pass
-                # Normal direct HTTP link not needing debrid -> hand straight to aria2
                 self.fallbackToAria2.emit(url, target_dir)
             else:
                 self.statusMessage.emit(f"AllDebrid: {ad_err.message}", True)
@@ -960,13 +1157,11 @@ class AllDebridResolverWorker(QThread):
             False,
         )
 
-        # Use /v4.1/magnet/status Live Mode (session + counter) every 5s
         session_id = random.randint(10000, 999999)
         counter = 0
         magnet_states: Dict[int, Dict[str, Any]] = {}
 
-        # Poll while magnets are active on AllDebrid cloud
-        for _ in range(360):  # Up to 30 mins max in current session
+        for _ in range(360):
             if not self._running or not pending_ids:
                 break
             self.msleep(5000)
@@ -989,10 +1184,10 @@ class AllDebridResolverWorker(QThread):
                 for mid in list(pending_ids.keys()):
                     st = magnet_states.get(mid, {})
                     code = int(st.get("statusCode", 0))
-                    if code == 4:  # Ready!
+                    if code == 4:
                         newly_ready.append(mid)
                         del pending_ids[mid]
-                    elif code >= 5:  # Error status codes (5..15)
+                    elif code >= 5:
                         status_desc = st.get("status", f"Error code {code}")
                         self.statusMessage.emit(f"AllDebrid Magnet #{mid} failed: {status_desc}", True)
                         del pending_ids[mid]
@@ -1080,19 +1275,26 @@ class AllDebridResolverWorker(QThread):
 
 import base64
 import json
+import logging
 import shutil
 import subprocess
 import sys
 import urllib.error
 import urllib.request
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Set
 
 from PySide6.QtCore import QThread, Signal
 
 from core.config import AppConfig
 from core.formatters import is_metadata_only_task
 from core.settings import SettingsManager
+
+_aria2_logger = logging.getLogger("DMAN.Aria2")
+_GENERIC_OUT_NAMES = {
+    "dl", "download", "file", "get", "stream", "play",
+    "watch", "index", "index.html", "index.htm", "index.php",
+}
 
 
 class Aria2RPCClient:
@@ -1128,13 +1330,13 @@ class Aria2RPCClient:
             f"--rpc-secret={AppConfig.RPC_SECRET}",
             "--rpc-allow-origin-all=true",
             f"--dir={default_dir}",
-            f"--input-file={session_path}",
             f"--save-session={session_path}",
-            "--save-session-interval=5",
+            "--save-session-interval=30",
             "--force-save=false",
             "--continue=true",
             "--auto-file-renaming=false",
             "--allow-overwrite=true",
+            "--content-disposition-default-utf8=true",
             f"--max-concurrent-downloads={max_concurrent}",
             f"--max-connection-per-server={max_conn}",
             f"--split={split_count}",
@@ -1154,9 +1356,11 @@ class Aria2RPCClient:
         if sys.platform == "win32":
             popen_kwargs["creationflags"] = subprocess.CREATE_NO_WINDOW
 
+        _aria2_logger.debug("Spawning aria2c daemon on port %s (dir='%s')", AppConfig.RPC_PORT, default_dir)
         try:
             self._process = subprocess.Popen(cmd, **popen_kwargs)
-        except OSError:
+        except OSError as exc:
+            _aria2_logger.error("Failed to spawn aria2c binary: %s", exc)
             return False
 
         import time
@@ -1282,10 +1486,17 @@ class Aria2RPCClient:
             "split": str(split_count),
             "min-split-size": min_split,
         }
-        if custom_filename:
-            options["out"] = custom_filename
+        cleaned_out = (custom_filename or "").strip()
+        if cleaned_out and cleaned_out.lower() not in _GENERIC_OUT_NAMES:
+            options["out"] = cleaned_out
+        elif cleaned_out:
+            _aria2_logger.debug(
+                "Suppressed generic 'out' filename '%s' so aria2c uses server Content-Disposition.",
+                cleaned_out,
+            )
 
         first_uri = uris[0] if uris else ""
+        _aria2_logger.debug("aria2.addUri -> uri=%s | options=%s", first_uri, options)
         if first_uri.lower().endswith(".torrent") and Path(first_uri).exists():
             raw_torrent = Path(first_uri).read_bytes()
             b64_torrent = base64.b64encode(raw_torrent).decode("ascii")
@@ -1340,6 +1551,7 @@ class Aria2PollerThread(QThread):
         super().__init__(parent)
         self.client = client
         self._running = True
+        self._logged_errors: Set[str] = set()
 
     def stop(self) -> None:
         self._running = False
@@ -1394,6 +1606,18 @@ class Aria2PollerThread(QThread):
                         clean_stopped.append(item)
 
                     combined = active + waiting + clean_stopped
+                    for item in combined:
+                        if item.get("status") == "error":
+                            egid = item.get("gid", "")
+                            if egid and egid not in self._logged_errors:
+                                self._logged_errors.add(egid)
+                                _aria2_logger.error(
+                                    "Task Error GID=%s | code=%s | msg='%s' | files=%s",
+                                    egid,
+                                    item.get("errorCode", "?"),
+                                    item.get("errorMessage", ""),
+                                    item.get("files", []),
+                                )
                     self.snapshotReady.emit(combined, global_stat, True)
                 else:
                     self.snapshotReady.emit([], {}, False)
@@ -1688,12 +1912,12 @@ import logging
 import sys
 import time
 from pathlib import Path
-from typing import List
+from typing import Any, Dict, List
 
 from backend.alldebrid_api import AllDebridClient, AllDebridError
 from backend.aria2_rpc import Aria2RPCClient
 from core.config import AppConfig
-from core.formatters import format_bytes, format_eta, format_speed
+from core.formatters import format_bytes, format_eta, format_speed, resolve_display_name, resolve_source_uri
 from core.link_parser import extract_smart_links
 from core.settings import SettingsManager
 from core.system_integration import SystemIntegration
@@ -1716,15 +1940,20 @@ class DMANCli:
         self.logger.debug("aria2c daemon is active and responsive.")
         return True
 
+    # ------------------------------------------------------------------
+    # 1. SYSTEM STATUS & DAEMON CONTROL
+    # ------------------------------------------------------------------
     def cmd_status(self, as_json: bool = False) -> int:
         rpc_ok = self.rpc_client.ensure_daemon_running()
         version = "Offline"
+        global_stat: Dict[str, Any] = {}
         if rpc_ok:
             try:
-                ver_res = self.rpc_client.call("aria2.getVersion")
+                ver_res = self.rpc_client.call("aria2.getVersion") or {}
                 version = ver_res.get("version", "Unknown")
-            except Exception as e:
-                self.logger.debug("Version call failed: %s", e)
+                global_stat = self.rpc_client.call("aria2.getGlobalStat") or {}
+            except Exception as exc:
+                self.logger.debug("aria2 status query failed: %s", exc)
 
         default_dir = self.settings.get("default_download_dir", AppConfig.get_default_download_dir())
         free_bytes = SystemIntegration.get_disk_free_bytes(default_dir)
@@ -1734,33 +1963,73 @@ class DMANCli:
         if self.settings.get("alldebrid_enabled", False) and self.ad_client.api_key:
             try:
                 user = self.ad_client.get_user_info(force_refresh=True)
-                ad_status = f"Connected ({user.get('username')}, {'Premium' if user.get('isPremium') else 'Free'})"
+                tier = "Premium" if user.get("isPremium") else ("Trial" if user.get("isTrial") else "Free")
+                ad_status = f"Connected ({user.get('username')}, {tier})"
                 ad_user = user
             except AllDebridError as exc:
-                ad_status = f"Auth Error: {exc.code}"
+                ad_status = f"Auth Error: [{exc.code}] {exc.message}"
 
         payload = {
+            "app_version": AppConfig.APP_VERSION,
             "aria2_rpc_online": rpc_ok,
             "aria2_version": version,
             "rpc_url": self.rpc_client.rpc_url,
+            "active_tasks": int(global_stat.get("numActive", 0)),
+            "waiting_tasks": int(global_stat.get("numWaiting", 0)),
+            "stopped_tasks": int(global_stat.get("numStopped", 0)),
+            "global_speed_bps": int(global_stat.get("downloadSpeed", 0)),
+            "global_speed_human": format_speed(int(global_stat.get("downloadSpeed", 0))),
             "default_download_dir": default_dir,
             "disk_free_bytes": free_bytes,
             "disk_free_human": format_bytes(free_bytes),
             "alldebrid_status": ad_status,
             "alldebrid_user": ad_user,
+            "log_file": str(AppConfig.get_log_file()),
         }
 
         if as_json:
             print(json.dumps(payload, indent=2, ensure_ascii=False))
             return 0
 
-        print(f"--- DMAN System Status ---")
-        print(f"aria2c RPC:        {'ONLINE' if rpc_ok else 'OFFLINE'} (v{version}) [{self.rpc_client.rpc_url}]")
+        print(f"=== DMAN v{AppConfig.APP_VERSION} System Status ===")
+        print(f"aria2c RPC:         {'ONLINE' if rpc_ok else 'OFFLINE'} (v{version}) [{self.rpc_client.rpc_url}]")
+        print(
+            f"Queue:              Active: {payload['active_tasks']} | "
+            f"Waiting: {payload['waiting_tasks']} | Stopped: {payload['stopped_tasks']} | "
+            f"Speed: {payload['global_speed_human']}"
+        )
         print(f"Download Directory: {default_dir}")
         print(f"Free Disk Space:    {format_bytes(free_bytes)}")
         print(f"AllDebrid Status:   {ad_status}")
+        print(f"Debug Log File:     {AppConfig.get_log_file()}")
         return 0 if rpc_ok else 1
 
+    def cmd_daemon(self, action: str) -> int:
+        if action == "start":
+            ok = self.rpc_client.ensure_daemon_running()
+            print("[OK] aria2c daemon is running." if ok else "[ERR] Failed to start aria2c daemon.")
+            return 0 if ok else 1
+        if action == "stop":
+            if not self.rpc_client.ping():
+                print("[INFO] aria2c daemon is already stopped.")
+                return 0
+            try:
+                self.rpc_client.call("aria2.saveSession")
+                self.rpc_client.call("aria2.shutdown")
+                print("[OK] aria2c daemon shutdown requested.")
+                return 0
+            except Exception as exc:
+                self.logger.error("Failed to stop aria2c daemon: %s", exc)
+                return 1
+        if action == "restart":
+            self.cmd_daemon("stop")
+            time.sleep(0.6)
+            return self.cmd_daemon("start")
+        return 1
+
+    # ------------------------------------------------------------------
+    # 2. LIST, INSPECT & PROBE (DIAGNOSTICS)
+    # ------------------------------------------------------------------
     def cmd_list(self, filter_type: str = "all", as_json: bool = False) -> int:
         if not self.ensure_backend():
             return 1
@@ -1768,7 +2037,7 @@ class DMANCli:
         keys = [
             "gid", "status", "totalLength", "completedLength",
             "downloadSpeed", "connections", "dir", "files",
-            "errorMessage", "errorCode",
+            "bittorrent", "infoHash", "errorMessage", "errorCode",
         ]
 
         active = self.rpc_client.call("aria2.tellActive", [keys]) or []
@@ -1788,8 +2057,8 @@ class DMANCli:
             f"=== Tasks: {len(all_items)} | Global Speed: {format_speed(int(global_stat.get('downloadSpeed', 0)))} "
             f"| Active: {global_stat.get('numActive', 0)} ==="
         )
-        print(f"{'GID':<16} {'STATUS':<10} {'SIZE':<12} {'LOADED':<12} {'SPEED':<12} {'PROGRESS':<8} {'NAME'}")
-        print("-" * 90)
+        print(f"{'GID':<16} {'STATUS':<10} {'SIZE':<11} {'LOADED':<11} {'SPEED':<11} {'ETA':<9} {'PROG':<7} {'NAME'}")
+        print("-" * 105)
 
         for item in all_items:
             gid = item.get("gid", "")
@@ -1797,82 +2066,273 @@ class DMANCli:
             total_b = int(item.get("totalLength", 0))
             comp_b = int(item.get("completedLength", 0))
             speed = int(item.get("downloadSpeed", 0))
-            prog = (comp_b / total_b * 100.0) if total_b > 0 else 0.0
-
-            name = "Unknown"
-            files = item.get("files", [])
-            if files:
-                p = files[0].get("path", "")
-                if p:
-                    name = Path(p).name
-                elif files[0].get("uris"):
-                    name = files[0]["uris"][0].get("uri", "").split("/")[-1]
+            prog = (comp_b / total_b * 100.0) if total_b > 0 else (100.0 if status == "complete" else 0.0)
+            eta = format_eta(total_b, comp_b, speed) if status == "active" else "~"
+            name = resolve_display_name(item)
+            if status == "error" and item.get("errorMessage"):
+                name = f"{name} [ERR {item.get('errorCode', '?')}: {item.get('errorMessage')}]"
 
             print(
-                f"{gid:<16} {status:<10} {format_bytes(total_b):<12} {format_bytes(comp_b):<12} "
-                f"{format_speed(speed):<12} {prog:>5.1f}%   {name}"
+                f"{gid:<16} {status:<10} {format_bytes(total_b):<11} {format_bytes(comp_b):<11} "
+                f"{format_speed(speed):<11} {eta:<9} {prog:>5.1f}%  {name}"
             )
         return 0
 
-    def cmd_add(self, links: List[str], save_dir: str = "", use_ad: bool = False, custom_name: str = "") -> int:
+    def cmd_inspect(self, gid: str, as_json: bool = False) -> int:
+        if not self.ensure_backend():
+            return 1
+        try:
+            info = self.rpc_client.call("aria2.tellStatus", [gid]) or {}
+        except Exception as exc:
+            self.logger.error("Could not inspect GID %s: %s", gid, exc)
+            return 1
+
+        if as_json:
+            print(json.dumps(info, indent=2, ensure_ascii=False))
+            return 0
+
+        total_b = int(info.get("totalLength", 0))
+        comp_b = int(info.get("completedLength", 0))
+        speed = int(info.get("downloadSpeed", 0))
+        prog = (comp_b / total_b * 100.0) if total_b > 0 else 0.0
+        print(f"=== Task Inspection: {gid} ===")
+        print(f"Name:         {resolve_display_name(info)}")
+        print(f"Status:       {info.get('status')}")
+        print(f"Progress:     {prog:.2f}% ({format_bytes(comp_b)} / {format_bytes(total_b)})")
+        print(f"Speed / ETA:  {format_speed(speed)} | {format_eta(total_b, comp_b, speed)}")
+        print(f"Connections:  {info.get('connections', 0)}")
+        print(f"Save Dir:     {info.get('dir', '')}")
+        print(f"Source URI:   {resolve_source_uri(info)}")
+        if info.get("errorCode") or info.get("errorMessage"):
+            print(f"Error:        [{info.get('errorCode')}] {info.get('errorMessage')}")
+        files = info.get("files", [])
+        if files:
+            print(f"Files ({len(files)}):")
+            for f in files:
+                print(f"  - {f.get('path') or '(unnamed)'} ({format_bytes(int(f.get('length', 0)))})")
+        return 0
+
+    def cmd_probe(self, links: List[str], as_json: bool = False) -> int:
+        extracted: List[str] = []
+        for raw in links:
+            extracted.extend(extract_smart_links(raw))
+        if not extracted:
+            self.logger.error("No valid links found to probe.")
+            return 1
+
+        report = []
+        for link in extracted:
+            is_cdn = AllDebridClient.is_direct_cdn_link(link)
+            is_sup = self.ad_client.is_host_supported(link)
+            url_fn = AllDebridClient.extract_url_filename(link)
+            entry: Dict[str, Any] = {
+                "url": link,
+                "is_direct_cdn": is_cdn,
+                "alldebrid_supported": is_sup,
+                "url_path_filename": url_fn or "(generic/none)",
+            }
+
+            if link.lower().startswith("magnet:?"):
+                entry["type"] = "magnet"
+            elif is_cdn or not is_sup or not self.ad_client.api_key:
+                entry["type"] = "alldebrid_cdn" if is_cdn else "direct_http"
+                http_meta = AllDebridClient.probe_direct_http_metadata(link)
+                entry["http_probe"] = http_meta
+                entry["resolved_filename"] = http_meta.get("filename") or "(auto via aria2 Content-Disposition)"
+                entry["size_bytes"] = http_meta.get("size", 0)
+                entry["size_human"] = format_bytes(int(http_meta.get("size", 0) or 0))
+            else:
+                entry["type"] = "alldebrid_hoster"
+                try:
+                    infos = self.ad_client.get_link_infos([link])
+                    entry["alldebrid_info"] = infos[0] if infos else {}
+                    if infos and "error" not in infos[0]:
+                        entry["resolved_filename"] = infos[0].get("filename", "")
+                        entry["size_bytes"] = int(infos[0].get("size", 0) or 0)
+                        entry["size_human"] = format_bytes(entry["size_bytes"])
+                except AllDebridError as exc:
+                    entry["alldebrid_error"] = {"code": exc.code, "message": exc.message}
+
+            report.append(entry)
+
+        if as_json:
+            print(json.dumps(report, indent=2, ensure_ascii=False))
+            return 0
+
+        for idx, r in enumerate(report, 1):
+            print(f"--- [{idx}] {r['url']} ---")
+            print(f"  Type:               {r.get('type')}")
+            print(f"  AllDebrid CDN:      {r['is_direct_cdn']} | Supported Host: {r['alldebrid_supported']}")
+            print(f"  URL Path Filename:  {r['url_path_filename']}")
+            if "http_probe" in r:
+                hp = r["http_probe"]
+                print(f"  HTTP Status:        {hp.get('status')} | Content-Type: {hp.get('content_type')}")
+                print(f"  Final URL:          {hp.get('final_url')}")
+                print(f"  Content-Disposition:{hp.get('content_disposition') or '(none)'}")
+            if "alldebrid_error" in r:
+                print(f"  AllDebrid Error:    [{r['alldebrid_error']['code']}] {r['alldebrid_error']['message']}")
+            print(f"  Resolved Filename:  {r.get('resolved_filename', 'N/A')}")
+            print(f"  Size:               {r.get('size_human', 'Unknown')}")
+        return 0
+
+    # ------------------------------------------------------------------
+    # 3. ADD & RESOLVE LINKS
+    # ------------------------------------------------------------------
+    def _resolve_and_enqueue_single(
+        self,
+        link: str,
+        target_dir: str,
+        use_ad: bool,
+        custom_name: str,
+        priority: str,
+    ) -> int:
+        resolved_url = link
+        target_filename = custom_name
+
+        if AllDebridClient.is_direct_cdn_link(link):
+            self.logger.debug("Direct AllDebrid CDN detected -> bypassing unlock: %s", link)
+            if not target_filename:
+                target_filename = AllDebridClient.extract_url_filename(link)
+                if not target_filename:
+                    meta = AllDebridClient.probe_direct_http_metadata(link)
+                    target_filename = meta.get("filename", "")
+        elif use_ad:
+            if not self.ad_client.api_key:
+                self.logger.warning("AllDebrid requested but API key is missing. Falling back to direct.")
+            elif self.ad_client.is_host_supported(link):
+                self.logger.info("Resolving via AllDebrid: %s", link)
+                try:
+                    if link.lower().startswith("magnet:?"):
+                        self.logger.info("Uploading magnet to AllDebrid cloud...")
+                        up = self.ad_client.upload_magnets([link])
+                        if up and up[0].get("ready"):
+                            mid = up[0]["id"]
+                            files_data = self.ad_client.get_magnet_files([mid])
+                            if files_data:
+                                flat = AllDebridClient.flatten_magnet_files_tree(files_data[0].get("files", []))
+                                added = 0
+                                for entry in flat:
+                                    sub = entry.get("subpath", "")
+                                    f_dir = str(Path(target_dir) / sub) if sub else target_dir
+                                    Path(f_dir).mkdir(parents=True, exist_ok=True)
+                                    unlocked = self.ad_client.unlock_link(entry["link"])
+                                    d_url = unlocked.get("link", entry["link"])
+                                    f_name = unlocked.get("filename") or entry["filename"]
+                                    gid = self.rpc_client.add_uri([d_url], f_dir, f_name)
+                                    self._apply_priority(gid, priority)
+                                    print(f"[OK] Added {f_name} -> GID: {gid}")
+                                    added += 1
+                                return added
+                        else:
+                            self.logger.warning("Magnet not cached on AllDebrid yet. Falling back to aria2 P2P.")
+                    elif link.lower().endswith(".torrent") and Path(link).exists():
+                        up_files = self.ad_client.upload_torrent_file(link)
+                        if up_files and up_files[0].get("ready"):
+                            tid = up_files[0]["id"]
+                            files_data = self.ad_client.get_magnet_files([tid])
+                            if files_data:
+                                flat = AllDebridClient.flatten_magnet_files_tree(files_data[0].get("files", []))
+                                added = 0
+                                for entry in flat:
+                                    unlocked = self.ad_client.unlock_link(entry["link"])
+                                    d_url = unlocked.get("link", entry["link"])
+                                    f_name = unlocked.get("filename") or entry["filename"]
+                                    gid = self.rpc_client.add_uri([d_url], target_dir, f_name)
+                                    self._apply_priority(gid, priority)
+                                    print(f"[OK] Added {f_name} -> GID: {gid}")
+                                    added += 1
+                                return added
+                    else:
+                        unlocked = self.ad_client.unlock_link(link)
+                        if unlocked.get("delayed"):
+                            delayed_id = int(unlocked["delayed"])
+                            self.logger.info("AllDebrid delayed link (id=%d), waiting...", delayed_id)
+                            for _ in range(36):
+                                time.sleep(5)
+                                dres = self.ad_client.check_delayed(delayed_id)
+                                if int(dres.get("status", 3)) == 2 and dres.get("link"):
+                                    resolved_url = dres["link"]
+                                    break
+                                if int(dres.get("status", 3)) == 3:
+                                    break
+                        else:
+                            resolved_url = unlocked.get("link", link)
+                        if not target_filename:
+                            fn = unlocked.get("filename", "")
+                            if not AllDebridClient.is_generic_filename(fn):
+                                target_filename = fn
+                except AllDebridError as exc:
+                    if exc.code in ("LINK_HOST_NOT_SUPPORTED", "LINK_NOT_SUPPORTED"):
+                        try:
+                            extracted_subs = self.ad_client.extract_redirector(link)
+                            if extracted_subs:
+                                added = 0
+                                for sub_l in extracted_subs:
+                                    added += self._resolve_and_enqueue_single(sub_l, target_dir, use_ad, "", priority)
+                                return added
+                        except Exception:
+                            pass
+                    self.logger.warning("AllDebrid resolution failed ([%s] %s). Falling back to aria2.", exc.code, exc.message)
+
+        try:
+            gid = self.rpc_client.add_uri([resolved_url], target_dir, target_filename)
+            self._apply_priority(gid, priority)
+            print(f"[OK] Added -> GID: {gid} | File: {target_filename or '(auto)'} | Dir: {target_dir}")
+            return 1
+        except Exception as exc:
+            self.logger.error("Failed to enqueue '%s': %s", link, exc)
+            return 0
+
+    def _apply_priority(self, gid: str, priority: str) -> None:
+        p = (priority or "normal").lower()
+        try:
+            if p == "high":
+                self.rpc_client.change_position(gid, 0, "POS_SET")
+            elif p == "low":
+                self.rpc_client.change_position(gid, 9999, "POS_SET")
+        except Exception:
+            pass
+
+    def cmd_add(
+        self,
+        links: List[str],
+        save_dir: str = "",
+        subfolder: str = "",
+        use_ad: bool = False,
+        custom_name: str = "",
+        priority: str = "normal",
+        watch_after: bool = False,
+    ) -> int:
         if not self.ensure_backend():
             return 1
 
-        extracted = []
+        extracted: List[str] = []
         for raw in links:
             extracted.extend(extract_smart_links(raw))
 
         if not extracted:
-            self.logger.error("No valid HTTP/FTP/Magnet links provided or extracted.")
+            self.logger.error("No valid HTTP/FTP/Magnet/Torrent links provided or extracted.")
             return 1
 
-        target_dir = save_dir.strip() or self.settings.get("default_download_dir", AppConfig.get_default_download_dir())
-        Path(target_dir).mkdir(parents=True, exist_ok=True)
+        base_dir = Path(save_dir.strip() or self.settings.get("default_download_dir", AppConfig.get_default_download_dir()))
+        if subfolder.strip():
+            base_dir = base_dir / subfolder.strip().strip("/\\")
+        target_dir = str(base_dir)
+        base_dir.mkdir(parents=True, exist_ok=True)
 
-        self.logger.info("Processing %d item(s) for directory: %s", len(extracted), target_dir)
+        self.logger.info("Processing %d item(s) -> %s (AllDebrid=%s)", len(extracted), target_dir, use_ad)
 
         success_count = 0
         for link in extracted:
-            resolved_url = link
-            target_filename = custom_name
+            success_count += self._resolve_and_enqueue_single(link, target_dir, use_ad, custom_name, priority)
 
-            if use_ad:
-                if not self.ad_client.api_key:
-                    self.logger.warning("AllDebrid requested but API key is missing. Falling back to direct.")
-                else:
-                    self.logger.info("Resolving via AllDebrid: %s", link)
-                    try:
-                        if link.lower().startswith("magnet:?"):
-                            self.logger.info("Uploading magnet to AllDebrid cloud...")
-                            up = self.ad_client.upload_magnets([link])
-                            if up and up[0].get("ready"):
-                                mid = up[0]["id"]
-                                files_data = self.ad_client.get_magnet_files([mid])
-                                if files_data:
-                                    flat = AllDebridClient.flatten_magnet_files_tree(files_data[0].get("files", []))
-                                    for entry in flat:
-                                        self.logger.info("Enqueuing resolved file: %s", entry["filename"])
-                                        gid = self.rpc_client.add_uri([entry["link"]], target_dir, entry["filename"])
-                                        print(f"[OK] Added {entry['filename']} -> GID: {gid}")
-                                        success_count += 1
-                                    continue
-                        else:
-                            unlocked = self.ad_client.unlock_link(link)
-                            resolved_url = unlocked.get("link", link)
-                            if not target_filename:
-                                target_filename = unlocked.get("filename", "")
-                    except AllDebridError as exc:
-                        self.logger.warning("AllDebrid resolution failed (%s). Falling back directly to aria2.", exc.message)
-
-            try:
-                gid = self.rpc_client.add_uri([resolved_url], target_dir, target_filename)
-                print(f"[OK] Added -> GID: {gid} ({resolved_url[:60]}...)")
-                success_count += 1
-            except Exception as e:
-                self.logger.error("Failed to enqueue '%s': %s", link, e)
-
+        if success_count > 0 and watch_after:
+            return self.cmd_watch(interval=1.0)
         return 0 if success_count > 0 else 1
 
+    # ------------------------------------------------------------------
+    # 4. TASK CONTROL ACTIONS
+    # ------------------------------------------------------------------
     def cmd_action(self, action: str, gid: str) -> int:
         if not self.ensure_backend():
             return 1
@@ -1885,99 +2345,293 @@ class DMANCli:
                 self.rpc_client.unpause(gid)
                 print(f"[OK] Resumed task {gid}")
             elif action == "remove":
-                self.rpc_client.remove(gid, "active")
+                st = "active"
+                try:
+                    info = self.rpc_client.call("aria2.tellStatus", [gid, ["status"]]) or {}
+                    st = info.get("status", "active")
+                except Exception:
+                    pass
+                self.rpc_client.remove(gid, st)
                 print(f"[OK] Removed task {gid}")
+            elif action == "retry":
+                info = self.rpc_client.call("aria2.tellStatus", [gid]) or {}
+                uri = resolve_source_uri(info)
+                save_dir = info.get("dir", self.settings.get("default_download_dir", AppConfig.get_default_download_dir()))
+                if not uri:
+                    self.logger.error("Cannot retry %s: source URI not found.", gid)
+                    return 1
+                self.rpc_client.remove(gid, info.get("status", "error"))
+                new_gid = self.rpc_client.add_uri([uri], save_dir)
+                print(f"[OK] Retried {gid} -> new GID: {new_gid}")
             elif action == "pause-all":
                 self.rpc_client.pause_all()
                 print("[OK] Paused all tasks")
             elif action == "resume-all":
                 self.rpc_client.unpause_all()
                 print("[OK] Resumed all tasks")
+            elif action == "purge":
+                self.rpc_client.call("aria2.purgeDownloadResult")
+                print("[OK] Purged completed/error/removed results from aria2c.")
             return 0
-        except Exception as e:
-            self.logger.error("Action '%s' failed for GID %s: %s", action, gid, e)
+        except Exception as exc:
+            self.logger.error("Action '%s' failed for GID %s: %s", action, gid, exc)
             return 1
 
-    def cmd_watch(self, interval: float = 1.0) -> int:
+    def cmd_priority(self, gid: str, level: str) -> int:
+        if not self.ensure_backend():
+            return 1
+        pos_map = {"high": 0, "normal": 50, "low": 9999}
+        pos = pos_map.get(level.lower(), 50)
+        try:
+            new_pos = self.rpc_client.change_position(gid, pos, "POS_SET")
+            print(f"[OK] Task {gid} priority set to {level.upper()} (queue position: {new_pos})")
+            return 0
+        except Exception as exc:
+            self.logger.error("Failed to set priority for %s: %s", gid, exc)
+            return 1
+
+    def cmd_move(self, gid: str, new_dir: str) -> int:
+        if not self.ensure_backend():
+            return 1
+        target = str(Path(new_dir.strip()).expanduser())
+        Path(target).mkdir(parents=True, exist_ok=True)
+        try:
+            self.rpc_client.change_item_dir(gid, target)
+            print(f"[OK] Updated save directory for {gid} -> {target}")
+            return 0
+        except Exception as exc:
+            self.logger.error("Failed to move %s: %s", gid, exc)
+            return 1
+
+    # ------------------------------------------------------------------
+    # 5. LIVE WATCH DASHBOARD
+    # ------------------------------------------------------------------
+    def cmd_watch(self, interval: float = 1.0, show_all: bool = False) -> int:
         if not self.ensure_backend():
             return 1
 
-        self.logger.info("Watching active downloads (Press Ctrl+C to exit)...")
+        keys = ["gid", "status", "totalLength", "completedLength", "downloadSpeed", "connections", "files", "bittorrent"]
         try:
             while True:
-                active = self.rpc_client.call(
-                    "aria2.tellActive",
-                    [["gid", "totalLength", "completedLength", "downloadSpeed", "files"]],
-                ) or []
+                active = self.rpc_client.call("aria2.tellActive", [keys]) or []
+                waiting = self.rpc_client.call("aria2.tellWaiting", [0, 50, keys]) or [] if show_all else []
                 stat = self.rpc_client.call("aria2.getGlobalStat", []) or {}
                 speed_str = format_speed(int(stat.get("downloadSpeed", 0)))
-                sys.stdout.write(f"\r\033[K[Active: {len(active)}] Speed: {speed_str:<12} ")
 
-                if active:
-                    first = active[0]
-                    t_b = int(first.get("totalLength", 0))
-                    c_b = int(first.get("completedLength", 0))
-                    prog = (c_b / t_b * 100.0) if t_b > 0 else 0.0
-                    sys.stdout.write(f"| GID {first['gid']} progress: {prog:5.1f}%")
+                lines = [
+                    f"=== DMAN Live Monitor (Ctrl+C to exit) ===",
+                    f"Active: {stat.get('numActive', 0)} | Waiting: {stat.get('numWaiting', 0)} | "
+                    f"Stopped: {stat.get('numStopped', 0)} | Global Speed: {speed_str}",
+                    "-" * 96,
+                ]
 
+                rows = active + waiting
+                if not rows:
+                    lines.append("  No active downloads right now...")
+                else:
+                    for item in rows[:20]:
+                        gid = item.get("gid", "")
+                        t_b = int(item.get("totalLength", 0))
+                        c_b = int(item.get("completedLength", 0))
+                        spd = int(item.get("downloadSpeed", 0))
+                        prog = (c_b / t_b * 100.0) if t_b > 0 else 0.0
+                        bar_w = 20
+                        filled = int(bar_w * prog / 100.0)
+                        bar = "#" * filled + "-" * (bar_w - filled)
+                        eta = format_eta(t_b, c_b, spd)
+                        name = resolve_display_name(item)[:36]
+                        lines.append(
+                            f"{gid:<16} [{bar}] {prog:5.1f}%  {format_speed(spd):<11} ETA:{eta:<8} {name}"
+                        )
+
+                # Clear screen and redraw cleanly
+                sys.stdout.write("\033[2J\033[H" + "\n".join(lines) + "\n")
                 sys.stdout.flush()
-                time.sleep(interval)
+                time.sleep(max(0.2, interval))
         except KeyboardInterrupt:
             print("\nWatch stopped.")
             return 0
 
+    # ------------------------------------------------------------------
+    # 6. CONFIG, ALLDEBRID & LOGS
+    # ------------------------------------------------------------------
+    def cmd_config(self, action: str, key: str = "", value: str = "", show_secret: bool = False) -> int:
+        if action == "show":
+            data = self.settings.as_dict()
+            if not show_secret and data.get("alldebrid_api_key"):
+                k = str(data["alldebrid_api_key"])
+                data["alldebrid_api_key"] = k[:4] + "..." + k[-4:] if len(k) > 8 else "***"
+            print(json.dumps(data, indent=2, ensure_ascii=False))
+            return 0
+        if action == "get":
+            if not key:
+                self.logger.error("Provide a setting key.")
+                return 1
+            print(json.dumps({key: self.settings.get(key)}, ensure_ascii=False))
+            return 0
+        if action == "set":
+            if not key:
+                self.logger.error("Provide a setting key and value.")
+                return 1
+            current = self.settings.get(key)
+            parsed_val: Any = value
+            if isinstance(current, bool):
+                parsed_val = value.strip().lower() in ("1", "true", "yes", "on")
+            elif isinstance(current, int):
+                parsed_val = int(value)
+            self.settings.set(key, parsed_val)
+            if self.rpc_client.ping():
+                self.rpc_client.apply_global_settings()
+            print(f"[OK] Set {key} = {parsed_val!r}")
+            return 0
+        return 1
+
+    def cmd_alldebrid(self, action: str, link: str = "", as_json: bool = False) -> int:
+        if not self.ad_client.api_key:
+            self.logger.error("AllDebrid API key is not configured. Use: config set alldebrid_api_key <KEY>")
+            return 1
+        try:
+            if action == "info":
+                user = self.ad_client.get_user_info(force_refresh=True)
+                domains = self.ad_client.get_supported_domains()
+                payload = {"user": user, "supported_domains_count": len(domains)}
+                if as_json:
+                    print(json.dumps(payload, indent=2, ensure_ascii=False))
+                else:
+                    print(f"Username:  {user.get('username')}")
+                    print(f"Premium:   {user.get('isPremium')} (Trial: {user.get('isTrial')})")
+                    print(f"Domains:   {len(domains)} supported hosts")
+                return 0
+            if action == "unlock":
+                if not link:
+                    self.logger.error("Provide a URL to unlock.")
+                    return 1
+                res = self.ad_client.unlock_link(link)
+                print(json.dumps(res, indent=2, ensure_ascii=False))
+                return 0
+        except AllDebridError as exc:
+            self.logger.error("AllDebrid error [%s]: %s", exc.code, exc.message)
+            return 1
+        return 1
+
+    def cmd_logs(self, lines: int = 50, follow: bool = False) -> int:
+        log_path = AppConfig.get_log_file()
+        if not log_path.exists():
+            print(f"No log file yet at {log_path}")
+            return 0
+
+        with open(log_path, "r", encoding="utf-8", errors="replace") as f:
+            all_lines = f.readlines()
+            for line in all_lines[-lines:]:
+                sys.stdout.write(line)
+            sys.stdout.flush()
+
+            if follow:
+                try:
+                    while True:
+                        line = f.readline()
+                        if line:
+                            sys.stdout.write(line)
+                            sys.stdout.flush()
+                        else:
+                            time.sleep(0.25)
+                except KeyboardInterrupt:
+                    print("\nStopped tailing logs.")
+        return 0
+
 
 def build_parser() -> argparse.ArgumentParser:
-    # Common flags inherited by all subcommands so --debug / --verbose work anywhere
     parent_parser = argparse.ArgumentParser(add_help=False)
-    parent_parser.add_argument("--debug", action="store_true", help="Enable verbose debug tracing")
-    parent_parser.add_argument("--verbose", action="store_true", help="Print extended detailed output")
+    parent_parser.add_argument("--debug", "-d", action="store_true", help="Enable verbose debug tracing (links, HTTP headers, API, RPC)")
+    parent_parser.add_argument("--verbose", "-v", action="store_true", help="Print extended detailed output")
 
     parser = argparse.ArgumentParser(
-        prog="dman",
-        description="DMAN CLI & Test Automation Controller",
+        prog="python main.py cli",
+        description="DMAN Full Terminal CLI & Debug Controller",
         parents=[parent_parser],
     )
 
-    subparsers = parser.add_subparsers(dest="command", help="CLI Subcommands")
+    subparsers = parser.add_subparsers(dest="command", help="Available CLI commands")
 
     # status
-    p_status = subparsers.add_parser("status", parents=[parent_parser], help="Print backend, daemon & account health status")
+    p_status = subparsers.add_parser("status", parents=[parent_parser], help="Show aria2c, disk space & AllDebrid status")
     p_status.add_argument("--json", action="store_true", help="Output machine-readable JSON")
 
+    # daemon
+    p_daemon = subparsers.add_parser("daemon", parents=[parent_parser], help="Control background aria2c daemon")
+    p_daemon.add_argument("daemon_action", choices=["start", "stop", "restart"], help="Daemon action")
+
     # list
-    p_list = subparsers.add_parser("list", parents=[parent_parser], help="List active, waiting, and stopped downloads")
-    p_list.add_argument(
-        "--filter",
-        choices=["all", "active", "waiting", "paused", "complete", "error"],
-        default="all",
-        help="Filter downloads by status",
-    )
+    p_list = subparsers.add_parser("list", parents=[parent_parser], help="List downloads")
+    p_list.add_argument("--filter", choices=["all", "active", "waiting", "paused", "complete", "error"], default="all")
     p_list.add_argument("--json", action="store_true", help="Output machine-readable JSON")
 
+    # inspect
+    p_inspect = subparsers.add_parser("inspect", parents=[parent_parser], help="Inspect full details of a task by GID")
+    p_inspect.add_argument("gid", help="Task GID")
+    p_inspect.add_argument("--json", action="store_true", help="Output raw aria2 JSON")
+
+    # probe
+    p_probe = subparsers.add_parser("probe", parents=[parent_parser], help="Analyze links (HTTP headers, Content-Disposition, AllDebrid) without downloading")
+    p_probe.add_argument("links", nargs="+", help="One or more URLs / Magnets to diagnose")
+    p_probe.add_argument("--json", action="store_true", help="Output machine-readable JSON")
+
     # add
-    p_add = subparsers.add_parser("add", parents=[parent_parser], help="Add one or more download links / magnets")
-    p_add.add_argument("links", nargs="+", help="Direct URLs, Magnet URIs, or .torrent files")
-    p_add.add_argument("-d", "--dir", default="", help="Custom destination folder")
+    p_add = subparsers.add_parser("add", parents=[parent_parser], help="Add one or more download links / magnets / .torrent files")
+    p_add.add_argument("links", nargs="+", help="Direct URLs, Magnet URIs, or .torrent paths")
+    p_add.add_argument("--dir", dest="save_dir", default="", help="Custom destination folder")
+    p_add.add_argument("--subfolder", default="", help="Optional subfolder inside destination")
     p_add.add_argument("-o", "--out", default="", help="Custom output filename")
-    p_add.add_argument("--alldebrid", action="store_true", help="Route links via AllDebrid unrestrictor")
+    p_add.add_argument("--alldebrid", dest="use_ad", action="store_true", default=None, help="Force route via AllDebrid")
+    p_add.add_argument("--no-alldebrid", dest="use_ad", action="store_false", help="Force bypass AllDebrid")
+    p_add.add_argument("--priority", choices=["high", "normal", "low"], default="normal", help="Queue priority")
+    p_add.add_argument("--watch", action="store_true", help="Open live monitor immediately after adding")
 
-    # control actions
-    p_pause = subparsers.add_parser("pause", parents=[parent_parser], help="Pause task by GID")
-    p_pause.add_argument("gid", help="Task GID")
+    # task controls
+    for act, desc in [
+        ("pause", "Pause task by GID"),
+        ("resume", "Resume task by GID"),
+        ("retry", "Retry failed/stopped task by GID"),
+        ("remove", "Remove task by GID"),
+    ]:
+        p_act = subparsers.add_parser(act, parents=[parent_parser], help=desc)
+        p_act.add_argument("gid", help="Task GID")
 
-    p_resume = subparsers.add_parser("resume", parents=[parent_parser], help="Resume task by GID")
-    p_resume.add_argument("gid", help="Task GID")
-
-    p_remove = subparsers.add_parser("remove", parents=[parent_parser], help="Remove task by GID")
-    p_remove.add_argument("gid", help="Task GID")
-
-    subparsers.add_parser("pause-all", parents=[parent_parser], help="Pause all ongoing tasks")
+    subparsers.add_parser("pause-all", parents=[parent_parser], help="Pause all active tasks")
     subparsers.add_parser("resume-all", parents=[parent_parser], help="Resume all paused tasks")
+    subparsers.add_parser("purge", parents=[parent_parser], help="Purge completed/error/removed tasks from aria2c")
+
+    # priority & move
+    p_prio = subparsers.add_parser("priority", parents=[parent_parser], help="Change task priority")
+    p_prio.add_argument("gid", help="Task GID")
+    p_prio.add_argument("level", choices=["high", "normal", "low"], help="Priority level")
+
+    p_move = subparsers.add_parser("move", parents=[parent_parser], help="Change save directory for a task")
+    p_move.add_argument("gid", help="Task GID")
+    p_move.add_argument("new_dir", help="New destination directory")
 
     # watch
-    p_watch = subparsers.add_parser("watch", parents=[parent_parser], help="Live stream download progress in terminal")
+    p_watch = subparsers.add_parser("watch", parents=[parent_parser], help="Live terminal download monitor")
     p_watch.add_argument("--interval", type=float, default=1.0, help="Refresh interval in seconds")
+    p_watch.add_argument("--all", dest="show_all", action="store_true", help="Include waiting tasks")
+
+    # config
+    p_cfg = subparsers.add_parser("config", parents=[parent_parser], help="View or modify DMAN settings")
+    p_cfg.add_argument("cfg_action", choices=["show", "get", "set"], help="Config action")
+    p_cfg.add_argument("key", nargs="?", default="", help="Setting key")
+    p_cfg.add_argument("value", nargs="?", default="", help="New value (for 'set')")
+    p_cfg.add_argument("--show-secret", action="store_true", help="Do not mask API keys in 'show'")
+
+    # alldebrid
+    p_ad = subparsers.add_parser("alldebrid", parents=[parent_parser], help="AllDebrid account info & link unlock test")
+    p_ad.add_argument("ad_action", choices=["info", "unlock"], help="AllDebrid action")
+    p_ad.add_argument("link", nargs="?", default="", help="Link to unlock (for 'unlock')")
+    p_ad.add_argument("--json", action="store_true", help="Output JSON")
+
+    # logs
+    p_logs = subparsers.add_parser("logs", parents=[parent_parser], help="Show or follow DMAN debug log file")
+    p_logs.add_argument("-n", "--lines", type=int, default=50, help="Number of recent lines to display")
+    p_logs.add_argument("-f", "--follow", action="store_true", help="Follow live log output (like tail -f)")
 
     return parser
 
@@ -1993,19 +2647,44 @@ def run_cli(args: List[str]) -> int:
 
     if parsed.command == "status":
         return cli.cmd_status(as_json=parsed.json)
-    elif parsed.command == "list":
+    if parsed.command == "daemon":
+        return cli.cmd_daemon(parsed.daemon_action)
+    if parsed.command == "list":
         return cli.cmd_list(filter_type=parsed.filter, as_json=parsed.json)
-    elif parsed.command == "add":
-        return cli.cmd_add(parsed.links, save_dir=parsed.dir, use_ad=parsed.alldebrid, custom_name=parsed.out)
-    elif parsed.command in ("pause", "resume", "remove"):
+    if parsed.command == "inspect":
+        return cli.cmd_inspect(parsed.gid, as_json=parsed.json)
+    if parsed.command == "probe":
+        return cli.cmd_probe(parsed.links, as_json=parsed.json)
+    if parsed.command == "add":
+        use_ad = bool(cli.settings.get("alldebrid_enabled", False)) if parsed.use_ad is None else parsed.use_ad
+        return cli.cmd_add(
+            parsed.links,
+            save_dir=parsed.save_dir,
+            subfolder=parsed.subfolder,
+            use_ad=use_ad,
+            custom_name=parsed.out,
+            priority=parsed.priority,
+            watch_after=parsed.watch,
+        )
+    if parsed.command in ("pause", "resume", "retry", "remove"):
         return cli.cmd_action(parsed.command, parsed.gid)
-    elif parsed.command in ("pause-all", "resume-all"):
+    if parsed.command in ("pause-all", "resume-all", "purge"):
         return cli.cmd_action(parsed.command, "")
-    elif parsed.command == "watch":
-        return cli.cmd_watch(interval=parsed.interval)
-    else:
-        parser.print_help()
-        return 0
+    if parsed.command == "priority":
+        return cli.cmd_priority(parsed.gid, parsed.level)
+    if parsed.command == "move":
+        return cli.cmd_move(parsed.gid, parsed.new_dir)
+    if parsed.command == "watch":
+        return cli.cmd_watch(interval=parsed.interval, show_all=parsed.show_all)
+    if parsed.command == "config":
+        return cli.cmd_config(parsed.cfg_action, key=parsed.key, value=parsed.value, show_secret=parsed.show_secret)
+    if parsed.command == "alldebrid":
+        return cli.cmd_alldebrid(parsed.ad_action, link=parsed.link, as_json=parsed.json)
+    if parsed.command == "logs":
+        return cli.cmd_logs(lines=parsed.lines, follow=parsed.follow)
+
+    parser.print_help()
+    return 0
 
 ================================================================================
 --- FILE: ./cli/logger.py ---
@@ -2014,12 +2693,17 @@ def run_cli(args: List[str]) -> int:
 import logging
 import sys
 from collections import deque
+from logging.handlers import RotatingFileHandler
+from pathlib import Path
+from typing import Optional
+
+from core.config import AppConfig
 
 
 class MemoryLogHandler(logging.Handler):
     """Thread-safe ring buffer log handler to expose live logs inside the GUI."""
 
-    def __init__(self, capacity: int = 1500) -> None:
+    def __init__(self, capacity: int = 2000) -> None:
         super().__init__()
         self.buffer: deque[str] = deque(maxlen=capacity)
 
@@ -2038,18 +2722,46 @@ class MemoryLogHandler(logging.Handler):
 
 
 GLOBAL_MEMORY_HANDLER = MemoryLogHandler()
+_DEBUG_ENABLED = False
 
 
-def setup_cli_logging(debug: bool = True, verbose: bool = False) -> logging.Logger:
-    level = logging.DEBUG if (debug or verbose) else logging.INFO
-    log_format = "%(asctime)s [%(levelname)s] %(name)s: %(message)s"
+def is_debug_enabled() -> bool:
+    return _DEBUG_ENABLED
+
+
+def set_debug_mode(enabled: bool) -> None:
+    global _DEBUG_ENABLED
+    _DEBUG_ENABLED = bool(enabled)
+    level = logging.DEBUG if _DEBUG_ENABLED else logging.INFO
+    logger = logging.getLogger("DMAN")
+    logger.setLevel(level)
+    for h in logger.handlers:
+        h.setLevel(level)
+    logger.info("Logging level switched to %s", "DEBUG" if _DEBUG_ENABLED else "INFO")
+
+
+def setup_cli_logging(
+    debug: bool = False,
+    verbose: bool = False,
+    log_file: Optional[Path] = None,
+) -> logging.Logger:
+    global _DEBUG_ENABLED
+    _DEBUG_ENABLED = bool(debug or verbose)
+    level = logging.DEBUG if _DEBUG_ENABLED else logging.INFO
+    log_format = "%(asctime)s [%(levelname)-5s] %(name)s: %(message)s"
     date_format = "%H:%M:%S"
 
     logger = logging.getLogger("DMAN")
     logger.setLevel(level)
+    logger.propagate = False
 
     while logger.handlers:
-        logger.handlers.pop()
+        h = logger.handlers.pop()
+        if h is not GLOBAL_MEMORY_HANDLER:
+            try:
+                h.close()
+            except Exception:
+                pass
 
     formatter = logging.Formatter(log_format, datefmt=date_format)
 
@@ -2061,6 +2773,23 @@ def setup_cli_logging(debug: bool = True, verbose: bool = False) -> logging.Logg
     GLOBAL_MEMORY_HANDLER.setLevel(level)
     GLOBAL_MEMORY_HANDLER.setFormatter(formatter)
     logger.addHandler(GLOBAL_MEMORY_HANDLER)
+
+    target_log = log_file or AppConfig.get_log_file()
+    try:
+        target_log.parent.mkdir(parents=True, exist_ok=True)
+        file_handler = RotatingFileHandler(
+            str(target_log),
+            maxBytes=5 * 1024 * 1024,
+            backupCount=3,
+            encoding="utf-8",
+        )
+        file_handler.setLevel(level)
+        file_handler.setFormatter(
+            logging.Formatter("%(asctime)s [%(levelname)-5s] %(name)s: %(message)s", datefmt="%Y-%m-%d %H:%M:%S")
+        )
+        logger.addHandler(file_handler)
+    except Exception:
+        pass
 
     return logger
 
@@ -2078,6 +2807,7 @@ import os
 import shutil
 import subprocess
 import sys
+import time
 from pathlib import Path
 from typing import Dict, List, Optional, Set
 
@@ -2086,7 +2816,7 @@ from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import QApplication, QFileDialog, QSystemTrayIcon
 
 import logging
-from cli.logger import GLOBAL_MEMORY_HANDLER
+from cli.logger import GLOBAL_MEMORY_HANDLER, is_debug_enabled, set_debug_mode
 from backend.alldebrid_api import (
     AllDebridClient,
     AllDebridError,
@@ -2183,6 +2913,8 @@ class AppController(QObject):
     def __init__(self, parent=None) -> None:
         super().__init__(parent)
         self._settings = SettingsManager()
+        if self._settings.get("debug_mode", False) and not is_debug_enabled():
+            set_debug_mode(True)
         self._rpc_client = Aria2RPCClient(self._settings)
         self._ad_client = AllDebridClient(self._settings.get("alldebrid_api_key", ""))
 
@@ -2210,6 +2942,7 @@ class AppController(QObject):
         self._staged_add_files: List[Dict] = []
         self._dialog_probe_worker: Optional[_AddDialogProbeWorker] = None
         self._show_row_numbers: bool = False
+        self._show_advanced_columns: bool = False
 
         # Track status transitions for notifications & post-download actions
         self._known_statuses: Dict[str, str] = {}
@@ -2438,12 +3171,29 @@ class AppController(QObject):
         return str(self._settings.get("remote_api_token", "dman_remote_2026"))
 
     @Property("QVariantList", notify=settingsChanged)
-    def recentDownloadDirs(self) -> List[str]:
-        saved = list(self._settings.get("recent_download_dirs", []))
+    def pinnedDownloadDirs(self) -> List[str]:
+        pinned = list(self._settings.get("pinned_download_dirs", []))
         default_d = self.defaultSaveDir
-        if default_d and default_d not in saved:
-            saved.insert(0, default_d)
-        return saved[:8]
+        if not pinned and default_d:
+            pinned = [default_d]
+        return pinned[:10]
+
+    @Slot(str)
+    def togglePinFolder(self, folder_path: str) -> None:
+        p = folder_path.strip()
+        if not p:
+            return
+        pinned = list(self._settings.get("pinned_download_dirs", []))
+        if p in pinned:
+            pinned.remove(p)
+        else:
+            pinned.append(p)
+        self._settings.set("pinned_download_dirs", pinned)
+        self.settingsChanged.emit()
+
+    @Slot(str, result=bool)
+    def isFolderPinned(self, folder_path: str) -> bool:
+        return folder_path.strip() in self._settings.get("pinned_download_dirs", [])
 
     @Slot(str, result=str)
     def getDiskFreeSpaceStr(self, folder_path: str) -> str:
@@ -2508,27 +3258,149 @@ class AppController(QObject):
         self._show_row_numbers = not self._show_row_numbers
         self.settingsChanged.emit()
 
+    @Property(bool, notify=settingsChanged)
+    def showAdvancedColumns(self) -> bool:
+        return self._show_advanced_columns
+
+    @Slot()
+    def toggleShowAdvancedColumns(self) -> None:
+        self._show_advanced_columns = not self._show_advanced_columns
+        self.settingsChanged.emit()
+
     # --- Native File/Folder Browsers ---
     @Slot(str, result=str)
     def browseFolder(self, current_dir: str = "") -> str:
         start_dir = current_dir.strip() or self.defaultSaveDir
+        if sys.platform.startswith("linux"):
+            zenity_bin = shutil.which("zenity")
+            if zenity_bin:
+                try:
+                    res = subprocess.run(
+                        [zenity_bin, "--file-selection", "--directory", f"--filename={start_dir}/", "--title=Select Download Directory"],
+                        capture_output=True,
+                        text=True,
+                    )
+                    return res.stdout.strip() if res.returncode == 0 else ""
+                except Exception:
+                    pass
+            kdialog_bin = shutil.which("kdialog")
+            if kdialog_bin:
+                try:
+                    res = subprocess.run(
+                        [kdialog_bin, "--getexistingdirectory", start_dir, "--title", "Select Download Directory"],
+                        capture_output=True,
+                        text=True,
+                    )
+                    return res.stdout.strip() if res.returncode == 0 else ""
+                except Exception:
+                    pass
+
         chosen = QFileDialog.getExistingDirectory(
             None,
             "Select Download Directory",
             start_dir,
-            QFileDialog.ShowDirsOnly | QFileDialog.DontResolveSymlinks,
+            QFileDialog.ShowDirsOnly,
         )
         return chosen if chosen else ""
 
     @Slot(result=str)
     def browseTorrentFile(self) -> str:
+        start_dir = self.defaultSaveDir
+        if sys.platform.startswith("linux"):
+            zenity_bin = shutil.which("zenity")
+            if zenity_bin:
+                try:
+                    res = subprocess.run(
+                        [zenity_bin, "--file-selection", f"--filename={start_dir}/", "--file-filter=Torrent files | *.torrent", "--title=Select .torrent File"],
+                        capture_output=True,
+                        text=True,
+                    )
+                    return res.stdout.strip() if res.returncode == 0 else ""
+                except Exception:
+                    pass
+            kdialog_bin = shutil.which("kdialog")
+            if kdialog_bin:
+                try:
+                    res = subprocess.run(
+                        [kdialog_bin, "--getopenfilename", start_dir, "*.torrent", "--title", "Select .torrent File"],
+                        capture_output=True,
+                        text=True,
+                    )
+                    return res.stdout.strip() if res.returncode == 0 else ""
+                except Exception:
+                    pass
+
         chosen, _ = QFileDialog.getOpenFileName(
             None,
             "Select .torrent File",
-            self.defaultSaveDir,
+            start_dir,
             "Torrent Files (*.torrent)",
         )
         return chosen if chosen else ""
+
+    @Slot(result="QVariantMap")
+    def getLifetimeStats(self) -> Dict:
+        return self._source_model.get_history_statistics()
+
+    @Slot(result=str)
+    def exportHistoryJson(self) -> str:
+        default_name = f"dman_history_{int(time.time())}.json"
+        save_path = str(Path(self.defaultSaveDir) / default_name)
+        if sys.platform.startswith("linux"):
+            zenity_bin = shutil.which("zenity")
+            if zenity_bin:
+                try:
+                    res = subprocess.run(
+                        [zenity_bin, "--file-selection", "--save", "--confirm-overwrite", f"--filename={save_path}", "--title=Export History JSON"],
+                        capture_output=True,
+                        text=True,
+                    )
+                    if res.returncode == 0 and res.stdout.strip():
+                        save_path = res.stdout.strip()
+                except Exception:
+                    pass
+        else:
+            chosen, _ = QFileDialog.getSaveFileName(None, "Export History JSON", save_path, "JSON Files (*.json)")
+            if chosen:
+                save_path = chosen
+
+        if save_path:
+            if not save_path.endswith(".json"):
+                save_path += ".json"
+            if self._source_model.export_history_file(save_path):
+                self.notificationEmitted.emit(f"History exported successfully: {save_path}", False)
+                return save_path
+        return ""
+
+    @Slot(result=bool)
+    def importHistoryJson(self) -> bool:
+        start_dir = self.defaultSaveDir
+        pick_path = ""
+        if sys.platform.startswith("linux"):
+            zenity_bin = shutil.which("zenity")
+            if zenity_bin:
+                try:
+                    res = subprocess.run(
+                        [zenity_bin, "--file-selection", f"--filename={start_dir}/", "--file-filter=JSON files | *.json", "--title=Import History JSON"],
+                        capture_output=True,
+                        text=True,
+                    )
+                    if res.returncode == 0 and res.stdout.strip():
+                        pick_path = res.stdout.strip()
+                except Exception:
+                    pass
+        if not pick_path:
+            chosen, _ = QFileDialog.getOpenFileName(None, "Import History JSON", start_dir, "JSON Files (*.json)")
+            pick_path = chosen
+
+        if pick_path and Path(pick_path).exists():
+            success, count = self._source_model.import_history_file(pick_path)
+            if success:
+                self.notificationEmitted.emit(f"Imported {count} downloads into history.", False)
+                return True
+            else:
+                self.notificationEmitted.emit("Failed to import history JSON (Invalid format).", True)
+        return False
 
     @Slot(str, result="QVariantMap")
     def analyzeLinksText(self, raw_text: str) -> Dict:
@@ -2854,6 +3726,21 @@ class AppController(QObject):
         self.settingsChanged.emit()
 
         staged_prio_map = {item["url"]: item.get("priority", "Normal") for item in self._staged_add_files}
+        staged_name_map = {
+            item["url"]: item.get("filename", "")
+            for item in self._staged_add_files
+            if item.get("filename")
+            and item.get("filename") not in ("Direct Debrid File", "Magnet Link", "File")
+            and not AllDebridClient.is_generic_filename(item.get("filename", ""))
+        }
+
+        _ctrl_logger.debug(
+            "addLinks called: count=%d | target_dir='%s' | use_alldebrid=%s | ad_enabled=%s",
+            len(links),
+            target_dir,
+            use_alldebrid,
+            self.alldebridEnabled,
+        )
 
         if use_alldebrid and self.alldebridEnabled and self._ad_client.api_key:
             direct_aria2_links: List[str] = []
@@ -2861,7 +3748,10 @@ class AppController(QObject):
 
             for l in links:
                 # Only route magnets, .torrent files, or explicitly supported AllDebrid hosters to AllDebridResolverWorker
-                if AllDebridClient.is_direct_cdn_link(l) or not self._ad_client.is_host_supported(l):
+                is_cdn = AllDebridClient.is_direct_cdn_link(l)
+                is_sup = self._ad_client.is_host_supported(l)
+                _ctrl_logger.debug("Link route check: url=%s | is_cdn=%s | is_supported=%s", l, is_cdn, is_sup)
+                if is_cdn or not is_sup:
                     direct_aria2_links.append(l)
                 else:
                     ad_supported_links.append(l)
@@ -2869,7 +3759,7 @@ class AppController(QObject):
             if direct_aria2_links:
                 _ctrl_logger.info("Fast-tracking %d direct link(s) straight to aria2c (bypassing AllDebrid).", len(direct_aria2_links))
                 for dlink in direct_aria2_links:
-                    fn = AllDebridClient.extract_url_filename(dlink)
+                    fn = staged_name_map.get(dlink) or AllDebridClient.extract_url_filename(dlink)
                     prio = staged_prio_map.get(dlink, "Normal")
                     self._enqueue_direct_aria2(dlink, target_dir, fn, priority=prio)
                 if not ad_supported_links:
@@ -2937,6 +3827,17 @@ class AppController(QObject):
             self.logsChanged.emit()
             self.notificationEmitted.emit(f"Failed to enqueue link: {exc}", True)
             return False
+
+    @Property(bool, notify=settingsChanged)
+    def debugMode(self) -> bool:
+        return is_debug_enabled()
+
+    @Slot(bool)
+    def setDebugMode(self, enabled: bool) -> None:
+        self._settings.set("debug_mode", bool(enabled))
+        set_debug_mode(bool(enabled))
+        self.settingsChanged.emit()
+        self.logsChanged.emit()
 
     @Property(str, notify=logsChanged)
     def debugLogsText(self) -> str:
@@ -3493,6 +4394,10 @@ class AppConfig:
     def get_state_file() -> Path:
         return AppConfig.get_config_dir() / "downloads_history.json"
 
+    @staticmethod
+    def get_log_file() -> Path:
+        return AppConfig.get_config_dir() / "dman_debug.log"
+
 ================================================================================
 --- FILE: ./core/formatters.py ---
 ================================================================================
@@ -3502,6 +4407,75 @@ from typing import Tuple
 from urllib.parse import unquote, urlparse
 
 _NAT_SORT_REGEX = re.compile(r"(\d+)")
+
+# Matches common anime/series episode patterns in strict priority order:
+# 1) S01E05, S1E5, E05, EP05, EP.05
+_EP_STANDARD_REGEX = re.compile(r"(?:s\d{1,2})?[\s._-]*e(?:p(?:isode)?)?[\s._-]*0*(\d{1,4})(?:v\d+)?(?:\b|[^\w])", re.IGNORECASE)
+# 2) [Title] - 05 [Quality] or Title_05.mkv or Title 05.mkv
+_EP_DELIMITED_REGEX = re.compile(r"(?:[\s._-]-\s*|\b(?:ep|episode)[\s._-]*)0*(\d{1,4})(?:v\d+)?(?:\b|[^\w])", re.IGNORECASE)
+# 3) Standalone numbers flanked by brackets/spaces like [05] or (05)
+_EP_BRACKET_REGEX = re.compile(r"[\[\(]0*(\d{1,4})(?:v\d+)?[\]\)]", re.IGNORECASE)
+
+# Strips video resolution, audio channels, codecs, year, and version tags to prevent false positives (e.g. 1080, 264, 265, 720)
+_NOISE_CLEANUP_REGEX = re.compile(
+    r"\b(?:2160p|1080p|720p|480p|360p|4k|8k|x264|h264|x265|h265|hevc|av1|xvid|10bit|8bit|5\.1|7\.1|2\.0|aac|opus|flac|mp3|dvd|bdrip|web-dl|webrip|v\d+)\b",
+    re.IGNORECASE,
+)
+
+
+def extract_episode_or_item_number(name: str, fallback_idx: int) -> int:
+    """
+    Intelligently extracts true episode number from filenames, ignoring codec numbers
+    like H.264, 1080p, AAC2.0, version suffixes like v2, and false positives.
+    """
+    if not name:
+        return fallback_idx
+
+    # Strip extension
+    stem = name.rsplit(".", 1)[0] if "." in name else name
+
+    # 1. First priority: Explicit standard SxxExx or Exx / EPxx pattern
+    std_match = _EP_STANDARD_REGEX.search(stem)
+    if std_match:
+        try:
+            return int(std_match.group(1))
+        except (ValueError, TypeError):
+            pass
+
+    # Clean technical video/audio noise
+    clean_stem = _NOISE_CLEANUP_REGEX.sub(" ", stem)
+
+    # 2. Second priority: Episode delimited by hyphens or words like ' - 05 '
+    del_match = _EP_DELIMITED_REGEX.search(clean_stem)
+    if del_match:
+        try:
+            val = int(del_match.group(1))
+            if 0 < val < 2000:
+                return val
+        except (ValueError, TypeError):
+            pass
+
+    # 3. Third priority: Episode in brackets [05]
+    bkt_match = _EP_BRACKET_REGEX.search(clean_stem)
+    if bkt_match:
+        try:
+            val = int(bkt_match.group(1))
+            if 0 < val < 2000:
+                return val
+        except (ValueError, TypeError):
+            pass
+
+    # 4. Fallback to general numbers in the sanitized string
+    raw_nums = re.findall(r"\b0*(\d{1,3})\b", clean_stem)
+    for token in reversed(raw_nums):
+        try:
+            val = int(token)
+            if 0 < val < 500:
+                return val
+        except (ValueError, TypeError):
+            pass
+
+    return fallback_idx
 
 
 def natural_sort_key(text: str) -> Tuple:
@@ -3531,6 +4505,16 @@ def extract_domain_from_url(url: str) -> str:
             host = host[4:]
         if host.endswith(".debrid.it") or host.endswith(".alldeb.ovh") or "alldebrid." in host:
             return "alldebrid.com"
+        # Ignore raw internal S3/CDN server IPs or storage buckets
+        if "uploadbay.co" in host or "amazonaws.com" in host or "backblazeb2.com" in host:
+            return ""
+        # Extract apex root domain for CDNs/subdomains like s3-eu-central-1.uploadbay.co -> uploadbay.co
+        parts = host.split(".")
+        if len(parts) > 2:
+            if parts[-2] in ("co", "com", "net", "org", "gov", "edu"):
+                host = ".".join(parts[-3:])
+            else:
+                host = ".".join(parts[-2:])
         return host
     except Exception:
         return ""
@@ -3795,6 +4779,8 @@ class SettingsManager:
         "remote_api_port": AppConfig.REMOTE_HTTP_PORT,
         "remote_api_token": "dman_remote_2026",
         "recent_download_dirs": [],
+        "pinned_download_dirs": [],
+        "debug_mode": False,
     }
 
     def __init__(self) -> None:
@@ -4012,6 +4998,7 @@ from PySide6.QtCore import (
 from core.config import AppConfig
 from core.formatters import (
     extract_domain_from_url,
+    extract_episode_or_item_number,
     format_bytes,
     format_eta,
     format_speed,
@@ -4101,6 +5088,82 @@ class DownloadModel(QAbstractListModel):
         if changed:
             self._save_permanent_history()
             self.sync_items([])
+
+    def get_history_statistics(self) -> Dict[str, Any]:
+        total_downloads = len(self._permanent_history)
+        total_bytes = 0
+        finished_count = 0
+        failed_count = 0
+        yearly_map: Dict[str, Dict[str, Any]] = {}
+
+        for entry in self._permanent_history.values():
+            b = int(entry.get("rawCompletedBytes") or entry.get("rawTotalBytes") or 0)
+            total_bytes += b
+            st = entry.get("status", "")
+            if st == "complete":
+                finished_count += 1
+            elif st in ("error", "missing"):
+                failed_count += 1
+
+            ts = entry.get("updatedAt", 0)
+            year_str = str(time.localtime(ts).tm_year) if ts > 0 else str(time.localtime().tm_year)
+            if year_str not in yearly_map:
+                yearly_map[year_str] = {"year": year_str, "bytes": 0, "count": 0}
+            yearly_map[year_str]["bytes"] += b
+            yearly_map[year_str]["count"] += 1
+
+        yearly_list = []
+        max_bytes = max((v["bytes"] for v in yearly_map.values()), default=1)
+        for yr in sorted(yearly_map.keys()):
+            v = yearly_map[yr]
+            ratio = (v["bytes"] / max_bytes) if max_bytes > 0 else 0.0
+            yearly_list.append({
+                "year": yr,
+                "bytes": v["bytes"],
+                "bytesStr": format_bytes(v["bytes"]),
+                "count": v["count"],
+                "ratio": ratio,
+            })
+
+        return {
+            "totalDownloads": total_downloads,
+            "totalBytes": total_bytes,
+            "totalBytesStr": format_bytes(total_bytes),
+            "finishedCount": finished_count,
+            "failedCount": failed_count,
+            "yearlyStats": yearly_list,
+        }
+
+    def export_history_file(self, target_path: str) -> bool:
+        try:
+            payload = {
+                "version": "1.0",
+                "exportedAt": int(time.time()),
+                "downloads": self._permanent_history,
+            }
+            Path(target_path).write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
+            return True
+        except Exception:
+            return False
+
+    def import_history_file(self, source_path: str) -> Tuple[bool, int]:
+        try:
+            content = Path(source_path).read_text(encoding="utf-8")
+            data = json.loads(content)
+            downloads = data.get("downloads", {}) if isinstance(data, dict) and "downloads" in data else data
+            if not isinstance(downloads, dict):
+                return False, 0
+            count = 0
+            for gid, entry in downloads.items():
+                if isinstance(entry, dict) and entry.get("gid"):
+                    self._permanent_history[gid] = entry
+                    count += 1
+            if count > 0:
+                self._save_permanent_history()
+                self.sync_items([])
+            return True, count
+        except Exception:
+            return False, 0
 
     def roleNames(self) -> Dict[int, bytes]:
         return {
@@ -4423,19 +5486,31 @@ class DownloadModel(QAbstractListModel):
             packages_map[pk].append(child)
 
         # Sort packages descending: newly added or recently updated batch sits at the very top
+        def get_package_mtime(pk: str) -> float:
+            children = packages_map[pk]
+            max_ts = max((c.get("updatedAt", 0) for c in children), default=0)
+            target_dir = children[0].get("saveDir", "") if children else ""
+            if target_dir:
+                try:
+                    p = Path(target_dir)
+                    if p.exists():
+                        max_ts = max(max_ts, p.stat().st_mtime)
+                except Exception:
+                    pass
+            return max_ts
+
         sorted_pkg_keys = sorted(
             packages_map.keys(),
-            key=lambda pk: max((c.get("updatedAt", 0) for c in packages_map[pk]), default=0),
+            key=get_package_mtime,
             reverse=True,
         )
 
         new_rows: List[Dict[str, Any]] = []
         for pk in sorted_pkg_keys:
             pkg_children = packages_map[pk]
-            # Inside the package, keep natural sorting (e.g. Episode 1, 2, 3...)
             pkg_children.sort(key=lambda c: natural_sort_key(c.get("name", "")))
-            for idx_num, child_row in enumerate(pkg_children, start=1):
-                child_row["itemNumber"] = idx_num
+            for fallback_idx, child_row in enumerate(pkg_children, start=1):
+                child_row["itemNumber"] = extract_episode_or_item_number(child_row.get("name", ""), fallback_idx)
             new_rows.append(self._build_package_header(pk, pkg_children))
             new_rows.extend(pkg_children)
 
@@ -5307,7 +6382,7 @@ Window {
             }
         }
 
-        // Save Directory + Subfolder + Browse Row
+        // Save Directory + Subfolder + Browse Row (Responsive Layout)
         RowLayout {
             Layout.fillWidth: true
             spacing: 8
@@ -5340,9 +6415,9 @@ Window {
 
             TextField {
                 id: subfolderInput
-                Layout.preferredWidth: 170
+                Layout.preferredWidth: Math.min(150, Math.floor(root.width * 0.22))
                 Layout.preferredHeight: 30
-                placeholderText: "+ Subfolder / Package Name"
+                placeholderText: "+ Subfolder"
                 placeholderTextColor: Theme.textMuted
                 color: Theme.textPrimary
                 font.pixelSize: Theme.fontSizeNormal
@@ -5358,9 +6433,33 @@ Window {
                 }
             }
 
+            // Pin / Unpin Current Folder Button
             Rectangle {
-                implicitWidth: 88
-                implicitHeight: 30
+                Layout.preferredWidth: 32
+                Layout.preferredHeight: 30
+                radius: Theme.radiusSmall
+                color: pinBtnMouse.containsMouse ? Theme.rowHover : Theme.bgHeader
+                border.color: root.controller.isFolderPinned(saveDirInput.text) ? Theme.statusActive : Theme.borderSubtle
+
+                Text {
+                    anchors.centerIn: parent
+                    text: root.controller.isFolderPinned(saveDirInput.text) ? "★" : "☆"
+                    color: root.controller.isFolderPinned(saveDirInput.text) ? Theme.statusActive : Theme.textSecondary
+                    font.pixelSize: 14
+                }
+
+                MouseArea {
+                    id: pinBtnMouse
+                    anchors.fill: parent
+                    hoverEnabled: true
+                    cursorShape: Qt.PointingHandCursor
+                    onClicked: root.controller.togglePinFolder(saveDirInput.text)
+                }
+            }
+
+            Rectangle {
+                Layout.preferredWidth: 80
+                Layout.preferredHeight: 30
                 radius: Theme.radiusSmall
                 color: browseMouse.containsMouse ? Theme.rowHover : Theme.bgHeader
                 border.color: Theme.borderSubtle
@@ -5387,7 +6486,7 @@ Window {
             }
         }
 
-        // Quick 1-Click Recent Folders Bar + Disk Free Space Indicator
+        // Pinned Folders Bar (Quick 1-Click Access)
         RowLayout {
             Layout.fillWidth: true
             spacing: 6
@@ -5400,48 +6499,57 @@ Window {
             }
 
             Text {
-                text: "| 1-Click Start in:"
-                color: Theme.textMuted
+                text: "| 📌 Pinned:"
+                color: Theme.textSecondary
                 font.pixelSize: Theme.fontSizeSmall
-                visible: root.controller.recentDownloadDirs.length > 0
+                font.bold: true
+                visible: root.controller.pinnedDownloadDirs.length > 0
             }
 
-            Repeater {
-                model: root.controller.recentDownloadDirs
-                delegate: Rectangle {
-                    implicitWidth: Math.min(160, qDirTxt.implicitWidth + 14)
-                    implicitHeight: 22
-                    radius: Theme.radiusSmall
-                    color: qDirMouse.containsMouse ? Theme.rowSelected : Theme.bgHeader
-                    border.color: Theme.borderSubtle
+            Flickable {
+                Layout.fillWidth: true
+                Layout.preferredHeight: 24
+                contentWidth: pinnedRow.width
+                clip: true
+                boundsBehavior: Flickable.StopAtBounds
 
-                    Text {
-                        id: qDirTxt
-                        anchors.centerIn: parent
-                        width: parent.width - 10
-                        text: modelData.split(/[\/\\]/).pop() || modelData
-                        color: Theme.textPrimary
-                        font.pixelSize: Theme.fontSizeSmall
-                        elide: Text.ElideMiddle
-                        horizontalAlignment: Text.AlignHCenter
-                    }
+                Row {
+                    id: pinnedRow
+                    spacing: 6
 
-                    MouseArea {
-                        id: qDirMouse
-                        anchors.fill: parent
-                        hoverEnabled: true
-                        cursorShape: Qt.PointingHandCursor
-                        onClicked: {
-                            saveDirInput.text = modelData
-                            if (root.detectedTotal > 0) {
-                                root.startImmediateDownload(modelData)
+                    Repeater {
+                        model: root.controller.pinnedDownloadDirs
+                        delegate: Rectangle {
+                            implicitWidth: Math.min(140, pDirTxt.implicitWidth + 14)
+                            implicitHeight: 22
+                            radius: Theme.radiusSmall
+                            color: pDirMouse.containsMouse ? Theme.rowSelected : Theme.bgHeader
+                            border.color: saveDirInput.text === modelData ? Theme.borderFocus : Theme.borderSubtle
+
+                            Text {
+                                id: pDirTxt
+                                anchors.centerIn: parent
+                                width: parent.width - 10
+                                text: modelData.split(/[\/\\]/).pop() || modelData
+                                color: Theme.textPrimary
+                                font.pixelSize: Theme.fontSizeSmall
+                                elide: Text.ElideMiddle
+                                horizontalAlignment: Text.AlignHCenter
+                            }
+
+                            MouseArea {
+                                id: pDirMouse
+                                anchors.fill: parent
+                                hoverEnabled: true
+                                cursorShape: Qt.PointingHandCursor
+                                onClicked: {
+                                    saveDirInput.text = modelData
+                                }
                             }
                         }
                     }
                 }
             }
-
-            Item { Layout.fillWidth: true }
         }
 
         // Options Row: Set as Default Folder + Use AllDebrid
@@ -6229,21 +7337,26 @@ Rectangle {
         }
     }
 
-    // Dynamic proportional column ratios (Total = 1.0)
-    readonly property real colNameRatio: 0.28
-    readonly property real colSizeRatio: 0.09
-    readonly property real colConnRatio: 0.06
-    readonly property real colStatusRatio: 0.12
-    readonly property real colSpeedRatio: 0.09
-    readonly property real colEtaRatio: 0.07
-    readonly property real colLoadedRatio: 0.09
-    readonly property real colProgressRatio: 0.10
-    readonly property real colSaveToRatio: 0.10
+    // Dynamic proportional column widths:
+    // When Adv is OFF: Status (85px), Speed (95px), Progress (90px). Name gets the rest (~75%+).
+    readonly property bool adv: root.controller.showAdvancedColumns
+
+    readonly property int colStatusWidth: adv ? Math.floor(root.width * 0.11) : 85
+    readonly property int colSpeedWidth: adv ? Math.floor(root.width * 0.09) : 95
+    readonly property int colProgressWidth: adv ? Math.floor(root.width * 0.10) : 90
+    readonly property int colSizeWidth: adv ? Math.floor(root.width * 0.09) : 0
+    readonly property int colConnWidth: adv ? Math.floor(root.width * 0.05) : 0
+    readonly property int colEtaWidth: adv ? Math.floor(root.width * 0.07) : 0
+    readonly property int colLoadedWidth: adv ? Math.floor(root.width * 0.09) : 0
+    readonly property int colSaveToWidth: adv ? Math.floor(root.width * 0.11) : 0
+
+    readonly property int colNameWidth: Math.max(200, root.width - (colStatusWidth + colSpeedWidth + colProgressWidth + colSizeWidth + colConnWidth + colEtaWidth + colLoadedWidth + colSaveToWidth))
 
     component HeaderCell: Rectangle {
         property string title: ""
-        property real ratio: 0.1
-        Layout.preferredWidth: Math.floor(root.width * ratio)
+        property int colWidth: 100
+        visible: colWidth > 0
+        Layout.preferredWidth: colWidth
         Layout.fillHeight: true
         color: "transparent"
 
@@ -6285,15 +7398,15 @@ Rectangle {
                 anchors.fill: parent
                 spacing: 0
 
-                HeaderCell { title: "Name"; ratio: root.colNameRatio }
-                HeaderCell { title: "Size"; ratio: root.colSizeRatio }
-                HeaderCell { title: "Conn."; ratio: root.colConnRatio }
-                HeaderCell { title: "Status"; ratio: root.colStatusRatio }
-                HeaderCell { title: "Speed"; ratio: root.colSpeedRatio }
-                HeaderCell { title: "ETA"; ratio: root.colEtaRatio }
-                HeaderCell { title: "Bytes Loaded"; ratio: root.colLoadedRatio }
-                HeaderCell { title: "Progress"; ratio: root.colProgressRatio }
-                HeaderCell { title: "Save to"; ratio: root.colSaveToRatio }
+                HeaderCell { title: "Name"; colWidth: root.colNameWidth }
+                HeaderCell { title: "Size"; colWidth: root.colSizeWidth }
+                HeaderCell { title: "Conn."; colWidth: root.colConnWidth }
+                HeaderCell { title: "Status"; colWidth: root.colStatusWidth }
+                HeaderCell { title: "Speed"; colWidth: root.colSpeedWidth }
+                HeaderCell { title: "ETA"; colWidth: root.colEtaWidth }
+                HeaderCell { title: "Bytes Loaded"; colWidth: root.colLoadedWidth }
+                HeaderCell { title: "Progress"; colWidth: root.colProgressWidth }
+                HeaderCell { title: "Save to"; colWidth: root.colSaveToWidth }
             }
         }
 
@@ -6414,7 +7527,7 @@ Rectangle {
 
                     // 1. Name
                     Item {
-                        Layout.preferredWidth: Math.floor(root.width * root.colNameRatio)
+                        Layout.preferredWidth: root.colNameWidth
                         Layout.fillHeight: true
 
                         RowLayout {
@@ -6426,9 +7539,9 @@ Rectangle {
                             // Expand/Collapse toggle for Package Parent rows
                             Text {
                                 visible: model.isPackage
-                                text: model.isExpanded ? "▾ 📁" : "▸ 📁"
+                                text: model.isExpanded ? "▾" : "▸"
                                 color: Theme.statusPaused
-                                font.pixelSize: Theme.fontSizeNormal
+                                font.pixelSize: 14
                                 font.bold: true
 
                                 MouseArea {
@@ -6447,7 +7560,7 @@ Rectangle {
                                 radius: 5
                                 color: {
                                     if (model.status === "active") return Theme.statusActive
-                                    if (model.status === "complete") return Theme.statusFinished // Purple
+                                    if (model.status === "complete") return Theme.statusFinished
                                     if (model.status === "paused") return Theme.statusPaused
                                     if (model.status === "error" || model.status === "missing") return Theme.statusError
                                     return Theme.textMuted
@@ -6506,9 +7619,10 @@ Rectangle {
                         }
                     }
 
-                    // 2. Size
+                    // 2. Size (Advanced Only)
                     Item {
-                        Layout.preferredWidth: Math.floor(root.width * root.colSizeRatio)
+                        visible: root.adv
+                        Layout.preferredWidth: root.colSizeWidth
                         Layout.fillHeight: true
                         Text {
                             anchors.verticalCenter: parent.verticalCenter
@@ -6522,9 +7636,10 @@ Rectangle {
                         }
                     }
 
-                    // 3. Connections
+                    // 3. Connections (Advanced Only)
                     Item {
-                        Layout.preferredWidth: Math.floor(root.width * root.colConnRatio)
+                        visible: root.adv
+                        Layout.preferredWidth: root.colConnWidth
                         Layout.fillHeight: true
                         Text {
                             anchors.verticalCenter: parent.verticalCenter
@@ -6538,7 +7653,7 @@ Rectangle {
 
                     // 4. Status
                     Item {
-                        Layout.preferredWidth: Math.floor(root.width * root.colStatusRatio)
+                        Layout.preferredWidth: root.colStatusWidth
                         Layout.fillHeight: true
                         Text {
                             anchors.verticalCenter: parent.verticalCenter
@@ -6547,7 +7662,7 @@ Rectangle {
                             anchors.right: parent.right
                             text: model.statusDisplay
                             color: {
-                                if (model.status === "complete") return Theme.statusFinished // Purple
+                                if (model.status === "complete") return Theme.statusFinished
                                 if (model.status === "error" || model.status === "missing") return Theme.statusError
                                 if (model.status === "paused") return Theme.statusPaused
                                 if (model.status === "active") return Theme.statusActive
@@ -6561,7 +7676,7 @@ Rectangle {
 
                     // 5. Speed
                     Item {
-                        Layout.preferredWidth: Math.floor(root.width * root.colSpeedRatio)
+                        Layout.preferredWidth: root.colSpeedWidth
                         Layout.fillHeight: true
                         Text {
                             anchors.verticalCenter: parent.verticalCenter
@@ -6576,9 +7691,10 @@ Rectangle {
                         }
                     }
 
-                    // 6. ETA
+                    // 6. ETA (Advanced Only)
                     Item {
-                        Layout.preferredWidth: Math.floor(root.width * root.colEtaRatio)
+                        visible: root.adv
+                        Layout.preferredWidth: root.colEtaWidth
                         Layout.fillHeight: true
                         Text {
                             anchors.verticalCenter: parent.verticalCenter
@@ -6590,15 +7706,15 @@ Rectangle {
                         }
                     }
 
-                    // 7. Bytes Loaded
+                    // 7. Bytes Loaded (Advanced Only)
                     Item {
-                        Layout.preferredWidth: Math.floor(root.width * root.colLoadedRatio)
+                        visible: root.adv
+                        Layout.preferredWidth: root.colLoadedWidth
                         Layout.fillHeight: true
                         Text {
                             anchors.verticalCenter: parent.verticalCenter
                             anchors.left: parent.left
                             anchors.leftMargin: 8
-                            anchors.right: parent.right
                             text: model.completedStr
                             color: Theme.textSecondary
                             font.pixelSize: Theme.fontSizeNormal
@@ -6608,7 +7724,7 @@ Rectangle {
 
                     // 8. Progress Bar Cell
                     Item {
-                        Layout.preferredWidth: Math.floor(root.width * root.colProgressRatio)
+                        Layout.preferredWidth: root.colProgressWidth
                         Layout.fillHeight: true
 
                         Rectangle {
@@ -6638,9 +7754,10 @@ Rectangle {
                         }
                     }
 
-                    // 9. Save To Path
+                    // 9. Save To Path (Advanced Only)
                     Item {
-                        Layout.preferredWidth: Math.floor(root.width * root.colSaveToRatio)
+                        visible: root.adv
+                        Layout.preferredWidth: root.colSaveToWidth
                         Layout.fillHeight: true
                         Text {
                             anchors.verticalCenter: parent.verticalCenter
@@ -6696,8 +7813,14 @@ Window {
     property string pinUrlDisplay: ""
     property string selectedPostAction: "nothing"
     property string selectedClipboardMode: "all"
+    property var historyStats: ({})
+
+    function refreshHistoryStats() {
+        root.historyStats = root.controller.getLifetimeStats()
+    }
 
     function openSettings() {
+        root.refreshHistoryStats()
         defaultDirField.text = root.controller.defaultSaveDir
         concurrentSpin.value = root.controller.maxConcurrentDownloads
         splitSpin.value = root.controller.splitCount
@@ -6812,7 +7935,8 @@ Window {
                         { title: "AllDebrid Cloud", icon: "⚡" },
                         { title: "System & Watchdog", icon: "🖥" },
                         { title: "Notifications", icon: "🔔" },
-                        { title: "Logs & Debugging", icon: "🐞" }
+                        { title: "Logs & Debugging", icon: "🐞" },
+                        { title: "History & Stats", icon: "📊" }
                     ]
 
                     delegate: Rectangle {
@@ -7384,6 +8508,159 @@ Window {
                     Item { Layout.fillHeight: true }
                 }
 
+                // PAGE 5: History & Lifetime Stats
+                ColumnLayout {
+                    anchors.fill: parent
+                    visible: root.currentTab === 5
+                    spacing: 12
+
+                    SectionCard {
+                        cardTitle: "Lifetime Bandwidth & Download Statistics"
+                        titleColor: Theme.accentBlue
+
+                        GridLayout {
+                            Layout.fillWidth: true
+                            columns: 4
+                            rowSpacing: 10
+                            columnSpacing: 16
+
+                            ColumnLayout {
+                                Text { text: "Total Downloads"; color: Theme.textMuted; font.pixelSize: Theme.fontSizeSmall }
+                                Text { text: (root.historyStats.totalDownloads || 0) + " tasks"; color: Theme.textPrimary; font.pixelSize: 15; font.bold: true }
+                            }
+                            ColumnLayout {
+                                Text { text: "Lifetime Bandwidth"; color: Theme.textMuted; font.pixelSize: Theme.fontSizeSmall }
+                                Text { text: root.historyStats.totalBytesStr || "0 B"; color: Theme.statusActive; font.pixelSize: 15; font.bold: true }
+                            }
+                            ColumnLayout {
+                                Text { text: "Finished Tasks"; color: Theme.textMuted; font.pixelSize: Theme.fontSizeSmall }
+                                Text { text: (root.historyStats.finishedCount || 0) + " completed"; color: Theme.statusFinished; font.pixelSize: 15; font.bold: true }
+                            }
+                            ColumnLayout {
+                                Text { text: "Failed / Attention"; color: Theme.textMuted; font.pixelSize: Theme.fontSizeSmall }
+                                Text { text: (root.historyStats.failedCount || 0) + " errors"; color: Theme.statusError; font.pixelSize: 15; font.bold: true }
+                            }
+                        }
+                    }
+
+                    SectionCard {
+                        cardTitle: "Yearly Bandwidth Usage Graph"
+                        titleColor: Theme.statusPaused
+                        Layout.fillHeight: true
+
+                        ColumnLayout {
+                            Layout.fillWidth: true
+                            Layout.fillHeight: true
+                            spacing: 8
+
+                            ListView {
+                                id: yearlyGraphList
+                                Layout.fillWidth: true
+                                Layout.fillHeight: true
+                                clip: true
+                                boundsBehavior: Flickable.StopAtBounds
+                                model: root.historyStats.yearlyStats || []
+
+                                delegate: RowLayout {
+                                    width: yearlyGraphList.width
+                                    height: 32
+                                    spacing: 10
+
+                                    Text {
+                                        Layout.preferredWidth: 45
+                                        text: modelData.year
+                                        color: Theme.textPrimary
+                                        font.pixelSize: Theme.fontSizeNormal
+                                        font.bold: true
+                                    }
+
+                                    Rectangle {
+                                        Layout.fillWidth: true
+                                        height: 18
+                                        radius: Theme.radiusSmall
+                                        color: Theme.bgInput
+                                        border.color: Theme.borderSubtle
+                                        clip: true
+
+                                        Rectangle {
+                                            width: parent.width * Math.max(0.04, modelData.ratio)
+                                            height: parent.height
+                                            radius: Theme.radiusSmall
+                                            color: Theme.accentBlue
+                                        }
+
+                                        Text {
+                                            anchors.verticalCenter: parent.verticalCenter
+                                            anchors.left: parent.left
+                                            anchors.leftMargin: 8
+                                            text: modelData.bytesStr + " (" + modelData.count + " files)"
+                                            color: "#FFFFFF"
+                                            font.pixelSize: Theme.fontSizeSmall
+                                            font.bold: true
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    // Export / Import Row
+                    RowLayout {
+                        Layout.fillWidth: true
+                        spacing: 12
+
+                        Rectangle {
+                            implicitWidth: 150
+                            implicitHeight: 32
+                            radius: Theme.radiusSmall
+                            color: Theme.bgHeader
+                            border.color: Theme.borderFocus
+
+                            Text {
+                                anchors.centerIn: parent
+                                text: "📤 Export History JSON"
+                                color: Theme.textPrimary
+                                font.pixelSize: Theme.fontSizeNormal
+                                font.bold: true
+                            }
+
+                            MouseArea {
+                                anchors.fill: parent
+                                cursorShape: Qt.PointingHandCursor
+                                onClicked: root.controller.exportHistoryJson()
+                            }
+                        }
+
+                        Rectangle {
+                            implicitWidth: 150
+                            implicitHeight: 32
+                            radius: Theme.radiusSmall
+                            color: Theme.bgHeader
+                            border.color: Theme.statusActive
+
+                            Text {
+                                anchors.centerIn: parent
+                                text: "📥 Import History JSON"
+                                color: Theme.textPrimary
+                                font.pixelSize: Theme.fontSizeNormal
+                                font.bold: true
+                            }
+
+                            MouseArea {
+                                anchors.fill: parent
+                                cursorShape: Qt.PointingHandCursor
+                                onClicked: {
+                                    if (root.controller.importHistoryJson()) {
+                                        root.refreshHistoryStats()
+                                    }
+                                }
+                            }
+                        }
+
+                        Item { Layout.fillWidth: true }
+                    }
+                }
+
                 // PAGE 4: Logs & Debugging
                 ColumnLayout {
                     anchors.fill: parent
@@ -7399,6 +8676,21 @@ Window {
                             color: Theme.accentBlue
                             font.pixelSize: 14
                             font.bold: true
+                        }
+
+                        CheckBox {
+                            id: debugModeToggle
+                            checked: root.controller.debugMode
+                            onToggled: root.controller.setDebugMode(checked)
+                            text: "Debug Trace"
+                            contentItem: Text {
+                                text: debugModeToggle.text
+                                color: debugModeToggle.checked ? Theme.statusActive : Theme.textSecondary
+                                font.pixelSize: Theme.fontSizeSmall
+                                font.bold: debugModeToggle.checked
+                                leftPadding: debugModeToggle.indicator.width + 6
+                                verticalAlignment: Text.AlignVCenter
+                            }
                         }
 
                         Item { Layout.fillWidth: true }
@@ -7675,47 +8967,6 @@ Rectangle {
         }
 
         ActionBtn {
-            iconText: "▶"
-            iconColor: Theme.statusActive
-            label: "Resume"
-            enabledBtn: root.controller.selectedGid !== ""
-            onTriggered: root.controller.resumeDownload(root.controller.selectedGid)
-        }
-
-        ActionBtn {
-            iconText: "⏸"
-            iconColor: Theme.statusPaused
-            label: "Pause"
-            enabledBtn: root.controller.selectedGid !== ""
-            onTriggered: root.controller.pauseDownload(root.controller.selectedGid)
-        }
-
-        ActionBtn {
-            iconText: "↻"
-            iconColor: Theme.accentBlue
-            label: "Retry"
-            enabledBtn: root.controller.selectedGid !== ""
-            onTriggered: root.controller.retryDownload(root.controller.selectedGid)
-        }
-
-        ActionBtn {
-            iconText: "✕"
-            iconColor: Theme.statusError
-            label: "Remove"
-            enabledBtn: root.controller.selectedGid !== ""
-            onTriggered: {
-                var item = root.controller.selectedItem
-                root.controller.removeDownload(root.controller.selectedGid, item.status || "")
-            }
-        }
-
-        Rectangle {
-            width: 1
-            height: 20
-            color: Theme.borderSubtle
-        }
-
-        ActionBtn {
             iconText: "▶▶"
             iconColor: Theme.accentBlue
             label: "Resume All"
@@ -7735,20 +8986,7 @@ Rectangle {
             color: Theme.borderSubtle
         }
 
-        ActionBtn {
-            iconText: "⚙"
-            iconColor: Theme.accentBlue
-            label: "Settings"
-            onTriggered: root.openSettingsRequested()
-        }
-
-        Rectangle {
-            width: 1
-            height: 20
-            color: Theme.borderSubtle
-        }
-
-        // Toggle Item Numbers ("num" button, OFF by default)
+        // Toggle Item Numbers ("Num" button, OFF by default)
         Rectangle {
             implicitWidth: numRow.implicitWidth + 16
             implicitHeight: 26
@@ -7784,6 +9022,56 @@ Rectangle {
                 cursorShape: Qt.PointingHandCursor
                 onClicked: root.controller.toggleShowRowNumbers()
             }
+        }
+
+        // Toggle Advanced Columns ("Adv" button, OFF by default)
+        Rectangle {
+            implicitWidth: advRow.implicitWidth + 16
+            implicitHeight: 26
+            radius: Theme.radiusSmall
+            color: root.controller.showAdvancedColumns ? Theme.rowSelected : (advMouse.containsMouse ? Theme.rowHover : Theme.bgHeader)
+            border.color: root.controller.showAdvancedColumns ? Theme.borderFocus : Theme.borderSubtle
+            border.width: 1
+
+            RowLayout {
+                id: advRow
+                anchors.centerIn: parent
+                spacing: 4
+
+                Text {
+                    text: "⚙"
+                    color: root.controller.showAdvancedColumns ? Theme.accentBlue : Theme.textMuted
+                    font.pixelSize: Theme.fontSizeNormal
+                }
+
+                Text {
+                    text: "Adv"
+                    color: root.controller.showAdvancedColumns ? Theme.textPrimary : Theme.textSecondary
+                    font.pixelSize: Theme.fontSizeNormal
+                    font.bold: root.controller.showAdvancedColumns
+                }
+            }
+
+            MouseArea {
+                id: advMouse
+                anchors.fill: parent
+                hoverEnabled: true
+                cursorShape: Qt.PointingHandCursor
+                onClicked: root.controller.toggleShowAdvancedColumns()
+            }
+        }
+
+        Rectangle {
+            width: 1
+            height: 20
+            color: Theme.borderSubtle
+        }
+
+        ActionBtn {
+            iconText: "⚙"
+            iconColor: Theme.accentBlue
+            label: "Settings"
+            onTriggered: root.openSettingsRequested()
         }
 
         Item {

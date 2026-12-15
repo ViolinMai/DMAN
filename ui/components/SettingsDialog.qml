@@ -23,8 +23,14 @@ Window {
     property string pinUrlDisplay: ""
     property string selectedPostAction: "nothing"
     property string selectedClipboardMode: "all"
+    property var historyStats: ({})
+
+    function refreshHistoryStats() {
+        root.historyStats = root.controller.getLifetimeStats()
+    }
 
     function openSettings() {
+        root.refreshHistoryStats()
         defaultDirField.text = root.controller.defaultSaveDir
         concurrentSpin.value = root.controller.maxConcurrentDownloads
         splitSpin.value = root.controller.splitCount
@@ -139,7 +145,8 @@ Window {
                         { title: "AllDebrid Cloud", icon: "⚡" },
                         { title: "System & Watchdog", icon: "🖥" },
                         { title: "Notifications", icon: "🔔" },
-                        { title: "Logs & Debugging", icon: "🐞" }
+                        { title: "Logs & Debugging", icon: "🐞" },
+                        { title: "History & Stats", icon: "📊" }
                     ]
 
                     delegate: Rectangle {
@@ -711,6 +718,159 @@ Window {
                     Item { Layout.fillHeight: true }
                 }
 
+                // PAGE 5: History & Lifetime Stats
+                ColumnLayout {
+                    anchors.fill: parent
+                    visible: root.currentTab === 5
+                    spacing: 12
+
+                    SectionCard {
+                        cardTitle: "Lifetime Bandwidth & Download Statistics"
+                        titleColor: Theme.accentBlue
+
+                        GridLayout {
+                            Layout.fillWidth: true
+                            columns: 4
+                            rowSpacing: 10
+                            columnSpacing: 16
+
+                            ColumnLayout {
+                                Text { text: "Total Downloads"; color: Theme.textMuted; font.pixelSize: Theme.fontSizeSmall }
+                                Text { text: (root.historyStats.totalDownloads || 0) + " tasks"; color: Theme.textPrimary; font.pixelSize: 15; font.bold: true }
+                            }
+                            ColumnLayout {
+                                Text { text: "Lifetime Bandwidth"; color: Theme.textMuted; font.pixelSize: Theme.fontSizeSmall }
+                                Text { text: root.historyStats.totalBytesStr || "0 B"; color: Theme.statusActive; font.pixelSize: 15; font.bold: true }
+                            }
+                            ColumnLayout {
+                                Text { text: "Finished Tasks"; color: Theme.textMuted; font.pixelSize: Theme.fontSizeSmall }
+                                Text { text: (root.historyStats.finishedCount || 0) + " completed"; color: Theme.statusFinished; font.pixelSize: 15; font.bold: true }
+                            }
+                            ColumnLayout {
+                                Text { text: "Failed / Attention"; color: Theme.textMuted; font.pixelSize: Theme.fontSizeSmall }
+                                Text { text: (root.historyStats.failedCount || 0) + " errors"; color: Theme.statusError; font.pixelSize: 15; font.bold: true }
+                            }
+                        }
+                    }
+
+                    SectionCard {
+                        cardTitle: "Yearly Bandwidth Usage Graph"
+                        titleColor: Theme.statusPaused
+                        Layout.fillHeight: true
+
+                        ColumnLayout {
+                            Layout.fillWidth: true
+                            Layout.fillHeight: true
+                            spacing: 8
+
+                            ListView {
+                                id: yearlyGraphList
+                                Layout.fillWidth: true
+                                Layout.fillHeight: true
+                                clip: true
+                                boundsBehavior: Flickable.StopAtBounds
+                                model: root.historyStats.yearlyStats || []
+
+                                delegate: RowLayout {
+                                    width: yearlyGraphList.width
+                                    height: 32
+                                    spacing: 10
+
+                                    Text {
+                                        Layout.preferredWidth: 45
+                                        text: modelData.year
+                                        color: Theme.textPrimary
+                                        font.pixelSize: Theme.fontSizeNormal
+                                        font.bold: true
+                                    }
+
+                                    Rectangle {
+                                        Layout.fillWidth: true
+                                        height: 18
+                                        radius: Theme.radiusSmall
+                                        color: Theme.bgInput
+                                        border.color: Theme.borderSubtle
+                                        clip: true
+
+                                        Rectangle {
+                                            width: parent.width * Math.max(0.04, modelData.ratio)
+                                            height: parent.height
+                                            radius: Theme.radiusSmall
+                                            color: Theme.accentBlue
+                                        }
+
+                                        Text {
+                                            anchors.verticalCenter: parent.verticalCenter
+                                            anchors.left: parent.left
+                                            anchors.leftMargin: 8
+                                            text: modelData.bytesStr + " (" + modelData.count + " files)"
+                                            color: "#FFFFFF"
+                                            font.pixelSize: Theme.fontSizeSmall
+                                            font.bold: true
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    // Export / Import Row
+                    RowLayout {
+                        Layout.fillWidth: true
+                        spacing: 12
+
+                        Rectangle {
+                            implicitWidth: 150
+                            implicitHeight: 32
+                            radius: Theme.radiusSmall
+                            color: Theme.bgHeader
+                            border.color: Theme.borderFocus
+
+                            Text {
+                                anchors.centerIn: parent
+                                text: "📤 Export History JSON"
+                                color: Theme.textPrimary
+                                font.pixelSize: Theme.fontSizeNormal
+                                font.bold: true
+                            }
+
+                            MouseArea {
+                                anchors.fill: parent
+                                cursorShape: Qt.PointingHandCursor
+                                onClicked: root.controller.exportHistoryJson()
+                            }
+                        }
+
+                        Rectangle {
+                            implicitWidth: 150
+                            implicitHeight: 32
+                            radius: Theme.radiusSmall
+                            color: Theme.bgHeader
+                            border.color: Theme.statusActive
+
+                            Text {
+                                anchors.centerIn: parent
+                                text: "📥 Import History JSON"
+                                color: Theme.textPrimary
+                                font.pixelSize: Theme.fontSizeNormal
+                                font.bold: true
+                            }
+
+                            MouseArea {
+                                anchors.fill: parent
+                                cursorShape: Qt.PointingHandCursor
+                                onClicked: {
+                                    if (root.controller.importHistoryJson()) {
+                                        root.refreshHistoryStats()
+                                    }
+                                }
+                            }
+                        }
+
+                        Item { Layout.fillWidth: true }
+                    }
+                }
+
                 // PAGE 4: Logs & Debugging
                 ColumnLayout {
                     anchors.fill: parent
@@ -726,6 +886,21 @@ Window {
                             color: Theme.accentBlue
                             font.pixelSize: 14
                             font.bold: true
+                        }
+
+                        CheckBox {
+                            id: debugModeToggle
+                            checked: root.controller.debugMode
+                            onToggled: root.controller.setDebugMode(checked)
+                            text: "Debug Trace"
+                            contentItem: Text {
+                                text: debugModeToggle.text
+                                color: debugModeToggle.checked ? Theme.statusActive : Theme.textSecondary
+                                font.pixelSize: Theme.fontSizeSmall
+                                font.bold: debugModeToggle.checked
+                                leftPadding: debugModeToggle.indicator.width + 6
+                                verticalAlignment: Text.AlignVCenter
+                            }
                         }
 
                         Item { Layout.fillWidth: true }

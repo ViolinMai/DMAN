@@ -583,7 +583,7 @@ Window {
             }
         }
 
-        // Save Directory + Subfolder + Browse Row
+        // Save Directory + Subfolder + Browse Row (Responsive Layout)
         RowLayout {
             Layout.fillWidth: true
             spacing: 8
@@ -616,9 +616,9 @@ Window {
 
             TextField {
                 id: subfolderInput
-                Layout.preferredWidth: 170
+                Layout.preferredWidth: Math.min(150, Math.floor(root.width * 0.22))
                 Layout.preferredHeight: 30
-                placeholderText: "+ Subfolder / Package Name"
+                placeholderText: "+ Subfolder"
                 placeholderTextColor: Theme.textMuted
                 color: Theme.textPrimary
                 font.pixelSize: Theme.fontSizeNormal
@@ -634,9 +634,33 @@ Window {
                 }
             }
 
+            // Pin / Unpin Current Folder Button
             Rectangle {
-                implicitWidth: 88
-                implicitHeight: 30
+                Layout.preferredWidth: 32
+                Layout.preferredHeight: 30
+                radius: Theme.radiusSmall
+                color: pinBtnMouse.containsMouse ? Theme.rowHover : Theme.bgHeader
+                border.color: root.controller.isFolderPinned(saveDirInput.text) ? Theme.statusActive : Theme.borderSubtle
+
+                Text {
+                    anchors.centerIn: parent
+                    text: root.controller.isFolderPinned(saveDirInput.text) ? "★" : "☆"
+                    color: root.controller.isFolderPinned(saveDirInput.text) ? Theme.statusActive : Theme.textSecondary
+                    font.pixelSize: 14
+                }
+
+                MouseArea {
+                    id: pinBtnMouse
+                    anchors.fill: parent
+                    hoverEnabled: true
+                    cursorShape: Qt.PointingHandCursor
+                    onClicked: root.controller.togglePinFolder(saveDirInput.text)
+                }
+            }
+
+            Rectangle {
+                Layout.preferredWidth: 80
+                Layout.preferredHeight: 30
                 radius: Theme.radiusSmall
                 color: browseMouse.containsMouse ? Theme.rowHover : Theme.bgHeader
                 border.color: Theme.borderSubtle
@@ -663,7 +687,7 @@ Window {
             }
         }
 
-        // Quick 1-Click Recent Folders Bar + Disk Free Space Indicator
+        // Pinned Folders Bar (Quick 1-Click Access)
         RowLayout {
             Layout.fillWidth: true
             spacing: 6
@@ -676,48 +700,57 @@ Window {
             }
 
             Text {
-                text: "| 1-Click Start in:"
-                color: Theme.textMuted
+                text: "| 📌 Pinned:"
+                color: Theme.textSecondary
                 font.pixelSize: Theme.fontSizeSmall
-                visible: root.controller.recentDownloadDirs.length > 0
+                font.bold: true
+                visible: root.controller.pinnedDownloadDirs.length > 0
             }
 
-            Repeater {
-                model: root.controller.recentDownloadDirs
-                delegate: Rectangle {
-                    implicitWidth: Math.min(160, qDirTxt.implicitWidth + 14)
-                    implicitHeight: 22
-                    radius: Theme.radiusSmall
-                    color: qDirMouse.containsMouse ? Theme.rowSelected : Theme.bgHeader
-                    border.color: Theme.borderSubtle
+            Flickable {
+                Layout.fillWidth: true
+                Layout.preferredHeight: 24
+                contentWidth: pinnedRow.width
+                clip: true
+                boundsBehavior: Flickable.StopAtBounds
 
-                    Text {
-                        id: qDirTxt
-                        anchors.centerIn: parent
-                        width: parent.width - 10
-                        text: modelData.split(/[\/\\]/).pop() || modelData
-                        color: Theme.textPrimary
-                        font.pixelSize: Theme.fontSizeSmall
-                        elide: Text.ElideMiddle
-                        horizontalAlignment: Text.AlignHCenter
-                    }
+                Row {
+                    id: pinnedRow
+                    spacing: 6
 
-                    MouseArea {
-                        id: qDirMouse
-                        anchors.fill: parent
-                        hoverEnabled: true
-                        cursorShape: Qt.PointingHandCursor
-                        onClicked: {
-                            saveDirInput.text = modelData
-                            if (root.detectedTotal > 0) {
-                                root.startImmediateDownload(modelData)
+                    Repeater {
+                        model: root.controller.pinnedDownloadDirs
+                        delegate: Rectangle {
+                            implicitWidth: Math.min(140, pDirTxt.implicitWidth + 14)
+                            implicitHeight: 22
+                            radius: Theme.radiusSmall
+                            color: pDirMouse.containsMouse ? Theme.rowSelected : Theme.bgHeader
+                            border.color: saveDirInput.text === modelData ? Theme.borderFocus : Theme.borderSubtle
+
+                            Text {
+                                id: pDirTxt
+                                anchors.centerIn: parent
+                                width: parent.width - 10
+                                text: modelData.split(/[\/\\]/).pop() || modelData
+                                color: Theme.textPrimary
+                                font.pixelSize: Theme.fontSizeSmall
+                                elide: Text.ElideMiddle
+                                horizontalAlignment: Text.AlignHCenter
+                            }
+
+                            MouseArea {
+                                id: pDirMouse
+                                anchors.fill: parent
+                                hoverEnabled: true
+                                cursorShape: Qt.PointingHandCursor
+                                onClicked: {
+                                    saveDirInput.text = modelData
+                                }
                             }
                         }
                     }
                 }
             }
-
-            Item { Layout.fillWidth: true }
         }
 
         // Options Row: Set as Default Folder + Use AllDebrid

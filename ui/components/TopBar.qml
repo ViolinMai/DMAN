@@ -83,47 +83,6 @@ Rectangle {
         }
 
         ActionBtn {
-            iconText: "▶"
-            iconColor: Theme.statusActive
-            label: "Resume"
-            enabledBtn: root.controller.selectedGid !== ""
-            onTriggered: root.controller.resumeDownload(root.controller.selectedGid)
-        }
-
-        ActionBtn {
-            iconText: "⏸"
-            iconColor: Theme.statusPaused
-            label: "Pause"
-            enabledBtn: root.controller.selectedGid !== ""
-            onTriggered: root.controller.pauseDownload(root.controller.selectedGid)
-        }
-
-        ActionBtn {
-            iconText: "↻"
-            iconColor: Theme.accentBlue
-            label: "Retry"
-            enabledBtn: root.controller.selectedGid !== ""
-            onTriggered: root.controller.retryDownload(root.controller.selectedGid)
-        }
-
-        ActionBtn {
-            iconText: "✕"
-            iconColor: Theme.statusError
-            label: "Remove"
-            enabledBtn: root.controller.selectedGid !== ""
-            onTriggered: {
-                var item = root.controller.selectedItem
-                root.controller.removeDownload(root.controller.selectedGid, item.status || "")
-            }
-        }
-
-        Rectangle {
-            width: 1
-            height: 20
-            color: Theme.borderSubtle
-        }
-
-        ActionBtn {
             iconText: "▶▶"
             iconColor: Theme.accentBlue
             label: "Resume All"
@@ -143,20 +102,7 @@ Rectangle {
             color: Theme.borderSubtle
         }
 
-        ActionBtn {
-            iconText: "⚙"
-            iconColor: Theme.accentBlue
-            label: "Settings"
-            onTriggered: root.openSettingsRequested()
-        }
-
-        Rectangle {
-            width: 1
-            height: 20
-            color: Theme.borderSubtle
-        }
-
-        // Toggle Item Numbers ("num" button, OFF by default)
+        // Toggle Item Numbers ("Num" button, OFF by default)
         Rectangle {
             implicitWidth: numRow.implicitWidth + 16
             implicitHeight: 26
@@ -192,6 +138,56 @@ Rectangle {
                 cursorShape: Qt.PointingHandCursor
                 onClicked: root.controller.toggleShowRowNumbers()
             }
+        }
+
+        // Toggle Advanced Columns ("Adv" button, OFF by default)
+        Rectangle {
+            implicitWidth: advRow.implicitWidth + 16
+            implicitHeight: 26
+            radius: Theme.radiusSmall
+            color: root.controller.showAdvancedColumns ? Theme.rowSelected : (advMouse.containsMouse ? Theme.rowHover : Theme.bgHeader)
+            border.color: root.controller.showAdvancedColumns ? Theme.borderFocus : Theme.borderSubtle
+            border.width: 1
+
+            RowLayout {
+                id: advRow
+                anchors.centerIn: parent
+                spacing: 4
+
+                Text {
+                    text: "⚙"
+                    color: root.controller.showAdvancedColumns ? Theme.accentBlue : Theme.textMuted
+                    font.pixelSize: Theme.fontSizeNormal
+                }
+
+                Text {
+                    text: "Adv"
+                    color: root.controller.showAdvancedColumns ? Theme.textPrimary : Theme.textSecondary
+                    font.pixelSize: Theme.fontSizeNormal
+                    font.bold: root.controller.showAdvancedColumns
+                }
+            }
+
+            MouseArea {
+                id: advMouse
+                anchors.fill: parent
+                hoverEnabled: true
+                cursorShape: Qt.PointingHandCursor
+                onClicked: root.controller.toggleShowAdvancedColumns()
+            }
+        }
+
+        Rectangle {
+            width: 1
+            height: 20
+            color: Theme.borderSubtle
+        }
+
+        ActionBtn {
+            iconText: "⚙"
+            iconColor: Theme.accentBlue
+            label: "Settings"
+            onTriggered: root.openSettingsRequested()
         }
 
         Item {

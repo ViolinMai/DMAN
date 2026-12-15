@@ -1,7 +1,6 @@
 {
   "modified": [
-    "main.py",
-    "core/system_integration.py"
+    "backend/alldebrid_api.py"
   ],
   "created": []
 }

@@ -13,8 +13,9 @@ from core.config import AppConfig
 
 
 def configure_environment() -> None:
+    # Completely suppress Qt Wayland text-input protocol spam
+    os.environ["QT_LOGGING_RULES"] = "qt.qpa.wayland.textinput=false;qt.qpa.wayland*=false;qt.qpa.*=false"
     QQuickStyle.setStyle("Basic")
-    os.environ.setdefault("QT_LOGGING_RULES", "qt.qpa.wayland.textinput=false")
 
     if sys.platform.startswith("linux"):
         if "WAYLAND_DISPLAY" in os.environ and "QT_QPA_PLATFORM" not in os.environ:
@@ -92,13 +93,33 @@ def setup_system_tray(app: QApplication, controller: AppController) -> QSystemTr
 
 
 def main() -> int:
-    # Route to headless CLI mode if invoked with 'cli' subcommand or CLI flags
-    if len(sys.argv) > 1 and sys.argv[1] == "cli":
-        from cli.cli_runner import run_cli
-        return run_cli(sys.argv[2:])
+    raw_args = sys.argv[1:]
+    cli_debug_flag = (
+        "--debug" in raw_args
+        or "-d" in raw_args
+        or os.environ.get("DMAN_DEBUG", "").strip() in ("1", "true", "yes")
+    )
 
+    # Route to headless CLI mode if invoked with 'cli' subcommand
+    if "cli" in raw_args and raw_args[0] in ("cli", "--debug", "-d"):
+        cli_idx = raw_args.index("cli")
+        cli_args = raw_args[cli_idx + 1 :]
+        if cli_debug_flag and "--debug" not in cli_args:
+            cli_args = ["--debug"] + cli_args
+        from cli.cli_runner import run_cli
+        return run_cli(cli_args)
+
+    from core.settings import SettingsManager
     from cli.logger import setup_cli_logging
-    setup_cli_logging(debug=True)
+    saved_debug = bool(SettingsManager().get("debug_mode", False))
+    logger = setup_cli_logging(debug=(cli_debug_flag or saved_debug))
+    logger.info(
+        "Starting %s v%s (GUI Mode | Debug=%s | Log=%s)",
+        AppConfig.APP_NAME,
+        AppConfig.APP_VERSION,
+        "ON" if (cli_debug_flag or saved_debug) else "OFF",
+        AppConfig.get_log_file(),
+    )
 
     configure_environment()
 

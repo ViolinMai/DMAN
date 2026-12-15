@@ -1,18 +1,25 @@
 import base64
 import json
+import logging
 import shutil
 import subprocess
 import sys
 import urllib.error
 import urllib.request
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Set
 
 from PySide6.QtCore import QThread, Signal
 
 from core.config import AppConfig
 from core.formatters import is_metadata_only_task
 from core.settings import SettingsManager
+
+_aria2_logger = logging.getLogger("DMAN.Aria2")
+_GENERIC_OUT_NAMES = {
+    "dl", "download", "file", "get", "stream", "play",
+    "watch", "index", "index.html", "index.htm", "index.php",
+}
 
 
 class Aria2RPCClient:
@@ -48,13 +55,13 @@ class Aria2RPCClient:
             f"--rpc-secret={AppConfig.RPC_SECRET}",
             "--rpc-allow-origin-all=true",
             f"--dir={default_dir}",
-            f"--input-file={session_path}",
             f"--save-session={session_path}",
-            "--save-session-interval=5",
+            "--save-session-interval=30",
             "--force-save=false",
             "--continue=true",
             "--auto-file-renaming=false",
             "--allow-overwrite=true",
+            "--content-disposition-default-utf8=true",
             f"--max-concurrent-downloads={max_concurrent}",
             f"--max-connection-per-server={max_conn}",
             f"--split={split_count}",
@@ -74,9 +81,11 @@ class Aria2RPCClient:
         if sys.platform == "win32":
             popen_kwargs["creationflags"] = subprocess.CREATE_NO_WINDOW
 
+        _aria2_logger.debug("Spawning aria2c daemon on port %s (dir='%s')", AppConfig.RPC_PORT, default_dir)
         try:
             self._process = subprocess.Popen(cmd, **popen_kwargs)
-        except OSError:
+        except OSError as exc:
+            _aria2_logger.error("Failed to spawn aria2c binary: %s", exc)
             return False
 
         import time
@@ -202,10 +211,17 @@ class Aria2RPCClient:
             "split": str(split_count),
             "min-split-size": min_split,
         }
-        if custom_filename:
-            options["out"] = custom_filename
+        cleaned_out = (custom_filename or "").strip()
+        if cleaned_out and cleaned_out.lower() not in _GENERIC_OUT_NAMES:
+            options["out"] = cleaned_out
+        elif cleaned_out:
+            _aria2_logger.debug(
+                "Suppressed generic 'out' filename '%s' so aria2c uses server Content-Disposition.",
+                cleaned_out,
+            )
 
         first_uri = uris[0] if uris else ""
+        _aria2_logger.debug("aria2.addUri -> uri=%s | options=%s", first_uri, options)
         if first_uri.lower().endswith(".torrent") and Path(first_uri).exists():
             raw_torrent = Path(first_uri).read_bytes()
             b64_torrent = base64.b64encode(raw_torrent).decode("ascii")
@@ -260,6 +276,7 @@ class Aria2PollerThread(QThread):
         super().__init__(parent)
         self.client = client
         self._running = True
+        self._logged_errors: Set[str] = set()
 
     def stop(self) -> None:
         self._running = False
@@ -314,6 +331,18 @@ class Aria2PollerThread(QThread):
                         clean_stopped.append(item)
 
                     combined = active + waiting + clean_stopped
+                    for item in combined:
+                        if item.get("status") == "error":
+                            egid = item.get("gid", "")
+                            if egid and egid not in self._logged_errors:
+                                self._logged_errors.add(egid)
+                                _aria2_logger.error(
+                                    "Task Error GID=%s | code=%s | msg='%s' | files=%s",
+                                    egid,
+                                    item.get("errorCode", "?"),
+                                    item.get("errorMessage", ""),
+                                    item.get("files", []),
+                                )
                     self.snapshotReady.emit(combined, global_stat, True)
                 else:
                     self.snapshotReady.emit([], {}, False)

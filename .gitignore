@@ -1,0 +1,25 @@
+# Virtual environments
+venv*/
+.venv/
+env/
+
+# Python cache & build
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+build/
+dist/
+*.egg-info/
+
+# Local logs, sessions & secrets
+*.log
+*.session
+.env
+patch.txt
+test.py
+
+# IDE & OS
+.vscode/
+.idea/
+.DS_Store

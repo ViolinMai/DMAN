@@ -1,13 +1,14 @@
 import gzip
 import json
+import logging
 import random
+import re
 import ssl
 import threading
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
-import logging
 import zlib
 from collections import deque
 from typing import Any, Dict, List, Optional, Tuple
@@ -17,6 +18,10 @@ from PySide6.QtCore import QThread, Signal
 from core.config import AppConfig
 
 _ad_logger = logging.getLogger("DMAN.AllDebrid")
+
+
+def _basename_clean(name: str) -> str:
+    return name.replace("\\", "/").split("/")[-1].strip()
 
 
 class AllDebridError(Exception):
@@ -73,7 +78,6 @@ class _AntiBanRateLimiter:
                 if now < self._cooldown_until:
                     sleep_needed = self._cooldown_until - now
                 else:
-                    # Clean timestamps older than 60s
                     while self._minute_window and (now - self._minute_window[0]) > 60.0:
                         self._minute_window.popleft()
 
@@ -106,6 +110,23 @@ class AllDebridClient:
         "AUTH_BLOCKED",
         "AUTH_USER_BANNED",
         "ACCOUNT_INVALID",
+    }
+
+    GENERIC_ENDPOINT_NAMES = {
+        "dl",
+        "download",
+        "file",
+        "get",
+        "stream",
+        "play",
+        "watch",
+        "index",
+        "index.html",
+        "index.htm",
+        "index.php",
+        "redirect",
+        "link",
+        "direct",
     }
 
     def __init__(self, api_key: str = "") -> None:
@@ -177,7 +198,12 @@ class AllDebridClient:
             query_str = urllib.parse.urlencode(merged_params, doseq=True)
             url = f"{url}?{query_str}"
 
-        _ad_logger.debug("API Request: %s %s", method.upper(), endpoint)
+        safe_params = {
+            k: ("***" if k in ("apikey", "password") else v)
+            for k, v in merged_params.items()
+        }
+        _ad_logger.debug("API Request: %s %s | params=%s", method.upper(), endpoint, safe_params)
+        req_t0 = time.monotonic()
         req = urllib.request.Request(url, data=data_bytes, headers=headers, method=method.upper())
         ssl_ctx = ssl.create_default_context()
 
@@ -198,6 +224,15 @@ class AllDebridClient:
         try:
             with urllib.request.urlopen(req, timeout=15.0, context=ssl_ctx) as resp:
                 raw_body = _decode_response_bytes(resp.read(), resp.headers.get("Content-Encoding", ""))
+                elapsed_ms = (time.monotonic() - req_t0) * 1000.0
+                _ad_logger.debug(
+                    "API Response: %s %s -> HTTP %s (%d bytes, %.0fms)",
+                    method.upper(),
+                    endpoint,
+                    getattr(resp, "status", 200),
+                    len(raw_body),
+                    elapsed_ms,
+                )
         except urllib.error.HTTPError as http_err:
             if http_err.code in (429, 502, 503, 504):
                 self._limiter.trigger_cooldown(30.0)
@@ -229,7 +264,6 @@ class AllDebridClient:
         if not raw_body:
             raise AllDebridError("EMPTY_RESPONSE", "Empty response received from AllDebrid.")
 
-        # Extract JSON object if wrapped by stray whitespace or proxy notices
         if not raw_body.startswith("{") and "{" in raw_body and "}" in raw_body:
             start_idx = raw_body.find("{")
             end_idx = raw_body.rfind("}")
@@ -276,7 +310,7 @@ class AllDebridClient:
             requires_auth=False,
         )
 
-    # --- User & Host Endpoints (/v4/user & /v4.1/user/hosts) ---
+    # --- User & Host Endpoints (/v4/user & /v4/hosts/domains) ---
     def get_user_info(self, force_refresh: bool = False) -> Dict[str, Any]:
         if self._cached_user is not None and not force_refresh:
             return self._cached_user
@@ -440,11 +474,54 @@ class AllDebridClient:
             pass
         return False
 
-    @staticmethod
-    def extract_url_filename(url: str) -> str:
+    @classmethod
+    def is_generic_filename(cls, name: str) -> bool:
+        cleaned = (name or "").strip().strip("/\\")
+        if not cleaned:
+            return True
+        low = cleaned.lower()
+        if low in cls.GENERIC_ENDPOINT_NAMES:
+            return True
+        if "." not in cleaned and len(cleaned) <= 3:
+            return True
+        return False
+
+    @classmethod
+    def parse_content_disposition(cls, header_val: str) -> str:
+        if not header_val:
+            return ""
+        # 1. RFC 5987: filename*=UTF-8''encoded%20name.mkv
+        m_ext = re.search(r"filename\*\s*=\s*(?:[^']*'[^']*')?([^;\r\n]+)", header_val, re.IGNORECASE)
+        if m_ext:
+            raw = m_ext.group(1).strip().strip('"').strip("'")
+            decoded = urllib.parse.unquote(raw).strip()
+            if decoded:
+                return _basename_clean(decoded)
+        # 2. Standard: filename="name.mkv" or filename=name.mkv
+        m_std = re.search(r'filename\s*=\s*"([^"]+)"', header_val, re.IGNORECASE)
+        if not m_std:
+            m_std = re.search(r"filename\s*=\s*([^;\r\n]+)", header_val, re.IGNORECASE)
+        if m_std:
+            raw = m_std.group(1).strip().strip('"').strip("'")
+            try:
+                raw = raw.encode("latin-1").decode("utf-8")
+            except Exception:
+                pass
+            decoded = urllib.parse.unquote(raw).strip()
+            if decoded:
+                return _basename_clean(decoded)
+        return ""
+
+    @classmethod
+    def extract_url_filename(cls, url: str) -> str:
         try:
-            path = urllib.parse.urlparse(url.strip()).path
+            path = urllib.parse.urlparse(url.strip()).path.rstrip("/")
+            if not path:
+                return ""
             name = urllib.parse.unquote(path.split("/")[-1]).strip()
+            if cls.is_generic_filename(name):
+                _ad_logger.debug("Ignoring generic URL path token '%s' from %s", name, url)
+                return ""
             return name
         except Exception:
             return ""
@@ -458,24 +535,90 @@ class AllDebridClient:
         infos = data.get("infos", [])
         return infos if isinstance(infos, list) else []
 
-    @staticmethod
-    def probe_direct_head_size(url: str) -> int:
-        try:
-            req = urllib.request.Request(
-                url,
-                headers={"User-Agent": "Mozilla/5.0"},
-                method="HEAD",
+    @classmethod
+    def probe_direct_http_metadata(cls, url: str) -> Dict[str, Any]:
+        """
+        Probes HTTP HEAD (with Range: bytes=0-0 GET fallback) to extract the true filename
+        from Content-Disposition or final redirected URL, plus Content-Length.
+        """
+        result: Dict[str, Any] = {
+            "filename": cls.extract_url_filename(url),
+            "size": 0,
+            "final_url": url,
+            "content_type": "",
+            "content_disposition": "",
+            "status": 0,
+        }
+        base_headers = {
+            "User-Agent": (
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                "AppleWebKit/537.36 (KHTML, like Gecko) "
+                "Chrome/131.0.0.0 Safari/537.36"
             )
-            with urllib.request.urlopen(req, timeout=3.5) as resp:
-                cl = resp.headers.get("Content-Length")
-                return int(cl) if cl and cl.isdigit() else 0
-        except Exception:
-            return 0
+        }
+
+        def _apply_resp(resp: Any, method_name: str) -> None:
+            result["status"] = getattr(resp, "status", 200)
+            result["final_url"] = resp.geturl() or url
+            result["content_type"] = resp.headers.get("Content-Type", "")
+            cd = resp.headers.get("Content-Disposition", "")
+            result["content_disposition"] = cd
+
+            cd_name = cls.parse_content_disposition(cd)
+            if cd_name and not cls.is_generic_filename(cd_name):
+                result["filename"] = cd_name
+            elif not result["filename"]:
+                redir_name = cls.extract_url_filename(result["final_url"])
+                if redir_name:
+                    result["filename"] = redir_name
+
+            cl = resp.headers.get("Content-Length")
+            cr = resp.headers.get("Content-Range", "")
+            m_cr = re.search(r"/(\d+)$", cr)
+            if m_cr:
+                result["size"] = int(m_cr.group(1))
+            elif cl and cl.isdigit() and int(cl) > 1:
+                result["size"] = int(cl)
+
+            _ad_logger.debug(
+                "HTTP %s probe: url=%s -> final=%s | status=%s | CD='%s' | resolved_name='%s' | size=%d",
+                method_name,
+                url,
+                result["final_url"],
+                result["status"],
+                cd,
+                result["filename"],
+                result["size"],
+            )
+
+        ssl_ctx = ssl.create_default_context()
+        try:
+            req = urllib.request.Request(url, headers=base_headers, method="HEAD")
+            with urllib.request.urlopen(req, timeout=4.5, context=ssl_ctx) as resp:
+                _apply_resp(resp, "HEAD")
+        except Exception as exc:
+            _ad_logger.debug("HTTP HEAD probe failed for %s: %s", url, exc)
+
+        if not result["filename"] or result["size"] <= 0:
+            try:
+                range_headers = dict(base_headers)
+                range_headers["Range"] = "bytes=0-0"
+                req = urllib.request.Request(url, headers=range_headers, method="GET")
+                with urllib.request.urlopen(req, timeout=4.5, context=ssl_ctx) as resp:
+                    _apply_resp(resp, "GET-Range")
+            except Exception as exc:
+                _ad_logger.debug("HTTP GET-Range probe failed for %s: %s", url, exc)
+
+        return result
+
+    @classmethod
+    def probe_direct_head_size(cls, url: str) -> int:
+        return int(cls.probe_direct_http_metadata(url).get("size", 0))
 
     def probe_links_metadata(self, links: List[str]) -> Dict[str, Any]:
         """
         Probes link names and total sizes safely using /v4/link/infos ONLY for supported
-        AllDebrid hosters, and HTTP HEAD for regular direct links or CDN links.
+        AllDebrid hosters, and HTTP HEAD/Range for regular direct links or CDN links.
         """
         total_bytes = 0
         items: List[Dict[str, Any]] = []
@@ -484,29 +627,43 @@ class AllDebridClient:
         for link in links[:40]:
             low = link.lower()
             if low.startswith("magnet:?"):
+                _ad_logger.debug("Probe classify: MAGNET -> %s", link[:80])
                 items.append({"link": link, "filename": "Magnet Link", "size": 0, "type": "magnet"})
             elif low.endswith(".torrent") and not low.startswith(("http://", "https://", "ftp://")):
                 fn = link.replace("\\", "/").split("/")[-1]
+                _ad_logger.debug("Probe classify: LOCAL_TORRENT -> %s", fn)
                 items.append({"link": link, "filename": fn, "size": 0, "type": "torrent"})
             elif self.is_direct_cdn_link(link):
-                fn = self.extract_url_filename(link) or "Direct Debrid File"
-                sz = self.probe_direct_head_size(link)
+                _ad_logger.debug("Probe classify: ALLDEBRID_DIRECT_CDN -> %s", link)
+                meta = self.probe_direct_http_metadata(link)
+                fn = meta.get("filename") or "Direct Debrid File"
+                sz = int(meta.get("size", 0) or 0)
                 total_bytes += sz
                 items.append({
                     "link": link,
-                    "directLink": link,
+                    "directLink": meta.get("final_url") or link,
                     "filename": fn,
                     "size": sz,
                     "host": "AllDebrid CDN",
                     "type": "direct_cdn",
+                    "httpMeta": meta,
                 })
             elif self._api_key and self.is_host_supported(link):
+                _ad_logger.debug("Probe classify: ALLDEBRID_HOSTER -> %s", link)
                 hoster_batch.append(link)
             else:
-                fn = self.extract_url_filename(link) or link
-                sz = self.probe_direct_head_size(link)
+                _ad_logger.debug("Probe classify: DIRECT_HTTP -> %s", link)
+                meta = self.probe_direct_http_metadata(link)
+                fn = meta.get("filename") or link
+                sz = int(meta.get("size", 0) or 0)
                 total_bytes += sz
-                items.append({"link": link, "filename": fn, "size": sz, "type": "direct"})
+                items.append({
+                    "link": link,
+                    "filename": fn,
+                    "size": sz,
+                    "type": "direct",
+                    "httpMeta": meta,
+                })
 
         if hoster_batch and self._api_key:
             try:
@@ -514,17 +671,21 @@ class AllDebridClient:
                 for info in infos:
                     if "error" in info:
                         orig = info.get("link", "")
-                        fn = self.extract_url_filename(orig) or orig
-                        sz = self.probe_direct_head_size(orig)
+                        _ad_logger.debug("Probe /v4/link/infos error for %s: %s", orig, info.get("error"))
+                        meta = self.probe_direct_http_metadata(orig)
+                        fn = meta.get("filename") or orig
+                        sz = int(meta.get("size", 0) or 0)
                         total_bytes += sz
-                        items.append({"link": orig, "filename": fn, "size": sz, "type": "direct"})
+                        items.append({"link": orig, "filename": fn, "size": sz, "type": "direct", "httpMeta": meta})
                     else:
                         sz = int(info.get("size", 0) or 0)
                         fn = info.get("filename") or self.extract_url_filename(info.get("link", ""))
+                        if self.is_generic_filename(fn):
+                            fn = ""
                         total_bytes += sz
                         items.append({
                             "link": info.get("link", ""),
-                            "filename": fn,
+                            "filename": fn or info.get("link", ""),
                             "size": sz,
                             "host": info.get("host", "AllDebrid"),
                             "type": "alldebrid",
@@ -534,10 +695,11 @@ class AllDebridClient:
                 _ad_logger.debug("Probe /v4/link/infos fallback: %s", exc)
 
         for link in hoster_batch:
-            fn = self.extract_url_filename(link) or link
-            sz = self.probe_direct_head_size(link)
+            meta = self.probe_direct_http_metadata(link)
+            fn = meta.get("filename") or link
+            sz = int(meta.get("size", 0) or 0)
             total_bytes += sz
-            items.append({"link": link, "filename": fn, "size": sz, "type": "direct"})
+            items.append({"link": link, "filename": fn, "size": sz, "type": "direct", "httpMeta": meta})
 
         return {"totalBytes": total_bytes, "items": items}
 
@@ -593,7 +755,6 @@ class AllDebridPinAuthWorker(QThread):
 
             self.pinGenerated.emit(pin_code, user_url, expires_in)
 
-            # Poll /v4/pin/check every 5 seconds as mandated by official AllDebrid documentation
             elapsed = 0
             while self._running and elapsed < expires_in:
                 self.msleep(5000)
@@ -642,8 +803,7 @@ class AllDebridResolverWorker(QThread):
         self.wait(2000)
 
     def _wait_delayed_link(self, delayed_id: int) -> Optional[str]:
-        # Poll every 5 seconds as required by AllDebrid documentation
-        for _ in range(36):  # Up to 3 minutes
+        for _ in range(36):
             if not self._running:
                 return None
             self.msleep(5000)
@@ -658,7 +818,14 @@ class AllDebridResolverWorker(QThread):
     def _unlock_and_emit(self, url: str, target_dir: str) -> None:
         if AllDebridClient.is_direct_cdn_link(url):
             fn = AllDebridClient.extract_url_filename(url)
-            _ad_logger.info("Direct CDN link detected -> bypassing unlock: %s (file='%s')", url, fn)
+            if not fn:
+                meta = AllDebridClient.probe_direct_http_metadata(url)
+                fn = meta.get("filename", "")
+            _ad_logger.info(
+                "Direct CDN link detected -> bypassing unlock: %s (resolved_file='%s')",
+                url,
+                fn or "(auto via Content-Disposition)",
+            )
             self.directLinkReady.emit(url, target_dir, fn)
             return
 
@@ -677,19 +844,29 @@ class AllDebridResolverWorker(QThread):
                 self.statusMessage.emit(f"AllDebrid: Generating delayed link ({filename or 'file'})...", False)
                 direct_url = self._wait_delayed_link(int(delayed_id))
                 if direct_url:
+                    if AllDebridClient.is_generic_filename(filename):
+                        filename = AllDebridClient.extract_url_filename(direct_url)
                     self.directLinkReady.emit(direct_url, target_dir, filename)
                 else:
                     self.statusMessage.emit("AllDebrid: Delayed link generation failed.", True)
                 return
 
             direct_url = unlocked.get("link", "")
+            if AllDebridClient.is_generic_filename(filename):
+                filename = AllDebridClient.extract_url_filename(direct_url)
+            _ad_logger.debug(
+                "Unlock result -> host=%s | filename='%s' | size=%s | direct_url=%s",
+                unlocked.get("host", ""),
+                filename or "(auto)",
+                unlocked.get("filesize", 0),
+                direct_url,
+            )
             if direct_url:
                 self.directLinkReady.emit(direct_url, target_dir, filename)
             else:
                 self.fallbackToAria2.emit(url, target_dir)
         except AllDebridError as ad_err:
             if ad_err.code in ("LINK_HOST_NOT_SUPPORTED", "LINK_NOT_SUPPORTED"):
-                # Try redirector endpoint if it's a link protector, else pass directly to aria2
                 try:
                     extracted = self.client.extract_redirector(url)
                     if extracted:
@@ -700,7 +877,6 @@ class AllDebridResolverWorker(QThread):
                         return
                 except Exception:
                     pass
-                # Normal direct HTTP link not needing debrid -> hand straight to aria2
                 self.fallbackToAria2.emit(url, target_dir)
             else:
                 self.statusMessage.emit(f"AllDebrid: {ad_err.message}", True)
@@ -743,13 +919,11 @@ class AllDebridResolverWorker(QThread):
             False,
         )
 
-        # Use /v4.1/magnet/status Live Mode (session + counter) every 5s
         session_id = random.randint(10000, 999999)
         counter = 0
         magnet_states: Dict[int, Dict[str, Any]] = {}
 
-        # Poll while magnets are active on AllDebrid cloud
-        for _ in range(360):  # Up to 30 mins max in current session
+        for _ in range(360):
             if not self._running or not pending_ids:
                 break
             self.msleep(5000)
@@ -772,10 +946,10 @@ class AllDebridResolverWorker(QThread):
                 for mid in list(pending_ids.keys()):
                     st = magnet_states.get(mid, {})
                     code = int(st.get("statusCode", 0))
-                    if code == 4:  # Ready!
+                    if code == 4:
                         newly_ready.append(mid)
                         del pending_ids[mid]
-                    elif code >= 5:  # Error status codes (5..15)
+                    elif code >= 5:
                         status_desc = st.get("status", f"Error code {code}")
                         self.statusMessage.emit(f"AllDebrid Magnet #{mid} failed: {status_desc}", True)
                         del pending_ids[mid]

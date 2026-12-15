@@ -4,6 +4,75 @@ from urllib.parse import unquote, urlparse
 
 _NAT_SORT_REGEX = re.compile(r"(\d+)")
 
+# Matches common anime/series episode patterns in strict priority order:
+# 1) S01E05, S1E5, E05, EP05, EP.05
+_EP_STANDARD_REGEX = re.compile(r"(?:s\d{1,2})?[\s._-]*e(?:p(?:isode)?)?[\s._-]*0*(\d{1,4})(?:v\d+)?(?:\b|[^\w])", re.IGNORECASE)
+# 2) [Title] - 05 [Quality] or Title_05.mkv or Title 05.mkv
+_EP_DELIMITED_REGEX = re.compile(r"(?:[\s._-]-\s*|\b(?:ep|episode)[\s._-]*)0*(\d{1,4})(?:v\d+)?(?:\b|[^\w])", re.IGNORECASE)
+# 3) Standalone numbers flanked by brackets/spaces like [05] or (05)
+_EP_BRACKET_REGEX = re.compile(r"[\[\(]0*(\d{1,4})(?:v\d+)?[\]\)]", re.IGNORECASE)
+
+# Strips video resolution, audio channels, codecs, year, and version tags to prevent false positives (e.g. 1080, 264, 265, 720)
+_NOISE_CLEANUP_REGEX = re.compile(
+    r"\b(?:2160p|1080p|720p|480p|360p|4k|8k|x264|h264|x265|h265|hevc|av1|xvid|10bit|8bit|5\.1|7\.1|2\.0|aac|opus|flac|mp3|dvd|bdrip|web-dl|webrip|v\d+)\b",
+    re.IGNORECASE,
+)
+
+
+def extract_episode_or_item_number(name: str, fallback_idx: int) -> int:
+    """
+    Intelligently extracts true episode number from filenames, ignoring codec numbers
+    like H.264, 1080p, AAC2.0, version suffixes like v2, and false positives.
+    """
+    if not name:
+        return fallback_idx
+
+    # Strip extension
+    stem = name.rsplit(".", 1)[0] if "." in name else name
+
+    # 1. First priority: Explicit standard SxxExx or Exx / EPxx pattern
+    std_match = _EP_STANDARD_REGEX.search(stem)
+    if std_match:
+        try:
+            return int(std_match.group(1))
+        except (ValueError, TypeError):
+            pass
+
+    # Clean technical video/audio noise
+    clean_stem = _NOISE_CLEANUP_REGEX.sub(" ", stem)
+
+    # 2. Second priority: Episode delimited by hyphens or words like ' - 05 '
+    del_match = _EP_DELIMITED_REGEX.search(clean_stem)
+    if del_match:
+        try:
+            val = int(del_match.group(1))
+            if 0 < val < 2000:
+                return val
+        except (ValueError, TypeError):
+            pass
+
+    # 3. Third priority: Episode in brackets [05]
+    bkt_match = _EP_BRACKET_REGEX.search(clean_stem)
+    if bkt_match:
+        try:
+            val = int(bkt_match.group(1))
+            if 0 < val < 2000:
+                return val
+        except (ValueError, TypeError):
+            pass
+
+    # 4. Fallback to general numbers in the sanitized string
+    raw_nums = re.findall(r"\b0*(\d{1,3})\b", clean_stem)
+    for token in reversed(raw_nums):
+        try:
+            val = int(token)
+            if 0 < val < 500:
+                return val
+        except (ValueError, TypeError):
+            pass
+
+    return fallback_idx
+
 
 def natural_sort_key(text: str) -> Tuple:
     """
@@ -32,6 +101,16 @@ def extract_domain_from_url(url: str) -> str:
             host = host[4:]
         if host.endswith(".debrid.it") or host.endswith(".alldeb.ovh") or "alldebrid." in host:
             return "alldebrid.com"
+        # Ignore raw internal S3/CDN server IPs or storage buckets
+        if "uploadbay.co" in host or "amazonaws.com" in host or "backblazeb2.com" in host:
+            return ""
+        # Extract apex root domain for CDNs/subdomains like s3-eu-central-1.uploadbay.co -> uploadbay.co
+        parts = host.split(".")
+        if len(parts) > 2:
+            if parts[-2] in ("co", "com", "net", "org", "gov", "edu"):
+                host = ".".join(parts[-3:])
+            else:
+                host = ".".join(parts[-2:])
         return host
     except Exception:
         return ""

@@ -38,6 +38,8 @@ class SettingsManager:
         "remote_api_port": AppConfig.REMOTE_HTTP_PORT,
         "remote_api_token": "dman_remote_2026",
         "recent_download_dirs": [],
+        "pinned_download_dirs": [],
+        "debug_mode": False,
     }
 
     def __init__(self) -> None:

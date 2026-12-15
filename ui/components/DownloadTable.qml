@@ -214,21 +214,26 @@ Rectangle {
         }
     }
 
-    // Dynamic proportional column ratios (Total = 1.0)
-    readonly property real colNameRatio: 0.28
-    readonly property real colSizeRatio: 0.09
-    readonly property real colConnRatio: 0.06
-    readonly property real colStatusRatio: 0.12
-    readonly property real colSpeedRatio: 0.09
-    readonly property real colEtaRatio: 0.07
-    readonly property real colLoadedRatio: 0.09
-    readonly property real colProgressRatio: 0.10
-    readonly property real colSaveToRatio: 0.10
+    // Dynamic proportional column widths:
+    // When Adv is OFF: Status (85px), Speed (95px), Progress (90px). Name gets the rest (~75%+).
+    readonly property bool adv: root.controller.showAdvancedColumns
+
+    readonly property int colStatusWidth: adv ? Math.floor(root.width * 0.11) : 85
+    readonly property int colSpeedWidth: adv ? Math.floor(root.width * 0.09) : 95
+    readonly property int colProgressWidth: adv ? Math.floor(root.width * 0.10) : 90
+    readonly property int colSizeWidth: adv ? Math.floor(root.width * 0.09) : 0
+    readonly property int colConnWidth: adv ? Math.floor(root.width * 0.05) : 0
+    readonly property int colEtaWidth: adv ? Math.floor(root.width * 0.07) : 0
+    readonly property int colLoadedWidth: adv ? Math.floor(root.width * 0.09) : 0
+    readonly property int colSaveToWidth: adv ? Math.floor(root.width * 0.11) : 0
+
+    readonly property int colNameWidth: Math.max(200, root.width - (colStatusWidth + colSpeedWidth + colProgressWidth + colSizeWidth + colConnWidth + colEtaWidth + colLoadedWidth + colSaveToWidth))
 
     component HeaderCell: Rectangle {
         property string title: ""
-        property real ratio: 0.1
-        Layout.preferredWidth: Math.floor(root.width * ratio)
+        property int colWidth: 100
+        visible: colWidth > 0
+        Layout.preferredWidth: colWidth
         Layout.fillHeight: true
         color: "transparent"
 
@@ -270,15 +275,15 @@ Rectangle {
                 anchors.fill: parent
                 spacing: 0
 
-                HeaderCell { title: "Name"; ratio: root.colNameRatio }
-                HeaderCell { title: "Size"; ratio: root.colSizeRatio }
-                HeaderCell { title: "Conn."; ratio: root.colConnRatio }
-                HeaderCell { title: "Status"; ratio: root.colStatusRatio }
-                HeaderCell { title: "Speed"; ratio: root.colSpeedRatio }
-                HeaderCell { title: "ETA"; ratio: root.colEtaRatio }
-                HeaderCell { title: "Bytes Loaded"; ratio: root.colLoadedRatio }
-                HeaderCell { title: "Progress"; ratio: root.colProgressRatio }
-                HeaderCell { title: "Save to"; ratio: root.colSaveToRatio }
+                HeaderCell { title: "Name"; colWidth: root.colNameWidth }
+                HeaderCell { title: "Size"; colWidth: root.colSizeWidth }
+                HeaderCell { title: "Conn."; colWidth: root.colConnWidth }
+                HeaderCell { title: "Status"; colWidth: root.colStatusWidth }
+                HeaderCell { title: "Speed"; colWidth: root.colSpeedWidth }
+                HeaderCell { title: "ETA"; colWidth: root.colEtaWidth }
+                HeaderCell { title: "Bytes Loaded"; colWidth: root.colLoadedWidth }
+                HeaderCell { title: "Progress"; colWidth: root.colProgressWidth }
+                HeaderCell { title: "Save to"; colWidth: root.colSaveToWidth }
             }
         }
 
@@ -399,7 +404,7 @@ Rectangle {
 
                     // 1. Name
                     Item {
-                        Layout.preferredWidth: Math.floor(root.width * root.colNameRatio)
+                        Layout.preferredWidth: root.colNameWidth
                         Layout.fillHeight: true
 
                         RowLayout {
@@ -411,9 +416,9 @@ Rectangle {
                             // Expand/Collapse toggle for Package Parent rows
                             Text {
                                 visible: model.isPackage
-                                text: model.isExpanded ? "▾ 📁" : "▸ 📁"
+                                text: model.isExpanded ? "▾" : "▸"
                                 color: Theme.statusPaused
-                                font.pixelSize: Theme.fontSizeNormal
+                                font.pixelSize: 14
                                 font.bold: true
 
                                 MouseArea {
@@ -432,7 +437,7 @@ Rectangle {
                                 radius: 5
                                 color: {
                                     if (model.status === "active") return Theme.statusActive
-                                    if (model.status === "complete") return Theme.statusFinished // Purple
+                                    if (model.status === "complete") return Theme.statusFinished
                                     if (model.status === "paused") return Theme.statusPaused
                                     if (model.status === "error" || model.status === "missing") return Theme.statusError
                                     return Theme.textMuted
@@ -491,9 +496,10 @@ Rectangle {
                         }
                     }
 
-                    // 2. Size
+                    // 2. Size (Advanced Only)
                     Item {
-                        Layout.preferredWidth: Math.floor(root.width * root.colSizeRatio)
+                        visible: root.adv
+                        Layout.preferredWidth: root.colSizeWidth
                         Layout.fillHeight: true
                         Text {
                             anchors.verticalCenter: parent.verticalCenter
@@ -507,9 +513,10 @@ Rectangle {
                         }
                     }
 
-                    // 3. Connections
+                    // 3. Connections (Advanced Only)
                     Item {
-                        Layout.preferredWidth: Math.floor(root.width * root.colConnRatio)
+                        visible: root.adv
+                        Layout.preferredWidth: root.colConnWidth
                         Layout.fillHeight: true
                         Text {
                             anchors.verticalCenter: parent.verticalCenter
@@ -523,7 +530,7 @@ Rectangle {
 
                     // 4. Status
                     Item {
-                        Layout.preferredWidth: Math.floor(root.width * root.colStatusRatio)
+                        Layout.preferredWidth: root.colStatusWidth
                         Layout.fillHeight: true
                         Text {
                             anchors.verticalCenter: parent.verticalCenter
@@ -532,7 +539,7 @@ Rectangle {
                             anchors.right: parent.right
                             text: model.statusDisplay
                             color: {
-                                if (model.status === "complete") return Theme.statusFinished // Purple
+                                if (model.status === "complete") return Theme.statusFinished
                                 if (model.status === "error" || model.status === "missing") return Theme.statusError
                                 if (model.status === "paused") return Theme.statusPaused
                                 if (model.status === "active") return Theme.statusActive
@@ -546,7 +553,7 @@ Rectangle {
 
                     // 5. Speed
                     Item {
-                        Layout.preferredWidth: Math.floor(root.width * root.colSpeedRatio)
+                        Layout.preferredWidth: root.colSpeedWidth
                         Layout.fillHeight: true
                         Text {
                             anchors.verticalCenter: parent.verticalCenter
@@ -561,9 +568,10 @@ Rectangle {
                         }
                     }
 
-                    // 6. ETA
+                    // 6. ETA (Advanced Only)
                     Item {
-                        Layout.preferredWidth: Math.floor(root.width * root.colEtaRatio)
+                        visible: root.adv
+                        Layout.preferredWidth: root.colEtaWidth
                         Layout.fillHeight: true
                         Text {
                             anchors.verticalCenter: parent.verticalCenter
@@ -575,15 +583,15 @@ Rectangle {
                         }
                     }
 
-                    // 7. Bytes Loaded
+                    // 7. Bytes Loaded (Advanced Only)
                     Item {
-                        Layout.preferredWidth: Math.floor(root.width * root.colLoadedRatio)
+                        visible: root.adv
+                        Layout.preferredWidth: root.colLoadedWidth
                         Layout.fillHeight: true
                         Text {
                             anchors.verticalCenter: parent.verticalCenter
                             anchors.left: parent.left
                             anchors.leftMargin: 8
-                            anchors.right: parent.right
                             text: model.completedStr
                             color: Theme.textSecondary
                             font.pixelSize: Theme.fontSizeNormal
@@ -593,7 +601,7 @@ Rectangle {
 
                     // 8. Progress Bar Cell
                     Item {
-                        Layout.preferredWidth: Math.floor(root.width * root.colProgressRatio)
+                        Layout.preferredWidth: root.colProgressWidth
                         Layout.fillHeight: true
 
                         Rectangle {
@@ -623,9 +631,10 @@ Rectangle {
                         }
                     }
 
-                    // 9. Save To Path
+                    // 9. Save To Path (Advanced Only)
                     Item {
-                        Layout.preferredWidth: Math.floor(root.width * root.colSaveToRatio)
+                        visible: root.adv
+                        Layout.preferredWidth: root.colSaveToWidth
                         Layout.fillHeight: true
                         Text {
                             anchors.verticalCenter: parent.verticalCenter

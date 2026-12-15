@@ -2,6 +2,7 @@ import os
 import shutil
 import subprocess
 import sys
+import time
 from pathlib import Path
 from typing import Dict, List, Optional, Set
 
@@ -10,7 +11,7 @@ from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import QApplication, QFileDialog, QSystemTrayIcon
 
 import logging
-from cli.logger import GLOBAL_MEMORY_HANDLER
+from cli.logger import GLOBAL_MEMORY_HANDLER, is_debug_enabled, set_debug_mode
 from backend.alldebrid_api import (
     AllDebridClient,
     AllDebridError,
@@ -107,6 +108,8 @@ class AppController(QObject):
     def __init__(self, parent=None) -> None:
         super().__init__(parent)
         self._settings = SettingsManager()
+        if self._settings.get("debug_mode", False) and not is_debug_enabled():
+            set_debug_mode(True)
         self._rpc_client = Aria2RPCClient(self._settings)
         self._ad_client = AllDebridClient(self._settings.get("alldebrid_api_key", ""))
 
@@ -134,6 +137,7 @@ class AppController(QObject):
         self._staged_add_files: List[Dict] = []
         self._dialog_probe_worker: Optional[_AddDialogProbeWorker] = None
         self._show_row_numbers: bool = False
+        self._show_advanced_columns: bool = False
 
         # Track status transitions for notifications & post-download actions
         self._known_statuses: Dict[str, str] = {}
@@ -362,12 +366,29 @@ class AppController(QObject):
         return str(self._settings.get("remote_api_token", "dman_remote_2026"))
 
     @Property("QVariantList", notify=settingsChanged)
-    def recentDownloadDirs(self) -> List[str]:
-        saved = list(self._settings.get("recent_download_dirs", []))
+    def pinnedDownloadDirs(self) -> List[str]:
+        pinned = list(self._settings.get("pinned_download_dirs", []))
         default_d = self.defaultSaveDir
-        if default_d and default_d not in saved:
-            saved.insert(0, default_d)
-        return saved[:8]
+        if not pinned and default_d:
+            pinned = [default_d]
+        return pinned[:10]
+
+    @Slot(str)
+    def togglePinFolder(self, folder_path: str) -> None:
+        p = folder_path.strip()
+        if not p:
+            return
+        pinned = list(self._settings.get("pinned_download_dirs", []))
+        if p in pinned:
+            pinned.remove(p)
+        else:
+            pinned.append(p)
+        self._settings.set("pinned_download_dirs", pinned)
+        self.settingsChanged.emit()
+
+    @Slot(str, result=bool)
+    def isFolderPinned(self, folder_path: str) -> bool:
+        return folder_path.strip() in self._settings.get("pinned_download_dirs", [])
 
     @Slot(str, result=str)
     def getDiskFreeSpaceStr(self, folder_path: str) -> str:
@@ -432,27 +453,149 @@ class AppController(QObject):
         self._show_row_numbers = not self._show_row_numbers
         self.settingsChanged.emit()
 
+    @Property(bool, notify=settingsChanged)
+    def showAdvancedColumns(self) -> bool:
+        return self._show_advanced_columns
+
+    @Slot()
+    def toggleShowAdvancedColumns(self) -> None:
+        self._show_advanced_columns = not self._show_advanced_columns
+        self.settingsChanged.emit()
+
     # --- Native File/Folder Browsers ---
     @Slot(str, result=str)
     def browseFolder(self, current_dir: str = "") -> str:
         start_dir = current_dir.strip() or self.defaultSaveDir
+        if sys.platform.startswith("linux"):
+            zenity_bin = shutil.which("zenity")
+            if zenity_bin:
+                try:
+                    res = subprocess.run(
+                        [zenity_bin, "--file-selection", "--directory", f"--filename={start_dir}/", "--title=Select Download Directory"],
+                        capture_output=True,
+                        text=True,
+                    )
+                    return res.stdout.strip() if res.returncode == 0 else ""
+                except Exception:
+                    pass
+            kdialog_bin = shutil.which("kdialog")
+            if kdialog_bin:
+                try:
+                    res = subprocess.run(
+                        [kdialog_bin, "--getexistingdirectory", start_dir, "--title", "Select Download Directory"],
+                        capture_output=True,
+                        text=True,
+                    )
+                    return res.stdout.strip() if res.returncode == 0 else ""
+                except Exception:
+                    pass
+
         chosen = QFileDialog.getExistingDirectory(
             None,
             "Select Download Directory",
             start_dir,
-            QFileDialog.ShowDirsOnly | QFileDialog.DontResolveSymlinks,
+            QFileDialog.ShowDirsOnly,
         )
         return chosen if chosen else ""
 
     @Slot(result=str)
     def browseTorrentFile(self) -> str:
+        start_dir = self.defaultSaveDir
+        if sys.platform.startswith("linux"):
+            zenity_bin = shutil.which("zenity")
+            if zenity_bin:
+                try:
+                    res = subprocess.run(
+                        [zenity_bin, "--file-selection", f"--filename={start_dir}/", "--file-filter=Torrent files | *.torrent", "--title=Select .torrent File"],
+                        capture_output=True,
+                        text=True,
+                    )
+                    return res.stdout.strip() if res.returncode == 0 else ""
+                except Exception:
+                    pass
+            kdialog_bin = shutil.which("kdialog")
+            if kdialog_bin:
+                try:
+                    res = subprocess.run(
+                        [kdialog_bin, "--getopenfilename", start_dir, "*.torrent", "--title", "Select .torrent File"],
+                        capture_output=True,
+                        text=True,
+                    )
+                    return res.stdout.strip() if res.returncode == 0 else ""
+                except Exception:
+                    pass
+
         chosen, _ = QFileDialog.getOpenFileName(
             None,
             "Select .torrent File",
-            self.defaultSaveDir,
+            start_dir,
             "Torrent Files (*.torrent)",
         )
         return chosen if chosen else ""
+
+    @Slot(result="QVariantMap")
+    def getLifetimeStats(self) -> Dict:
+        return self._source_model.get_history_statistics()
+
+    @Slot(result=str)
+    def exportHistoryJson(self) -> str:
+        default_name = f"dman_history_{int(time.time())}.json"
+        save_path = str(Path(self.defaultSaveDir) / default_name)
+        if sys.platform.startswith("linux"):
+            zenity_bin = shutil.which("zenity")
+            if zenity_bin:
+                try:
+                    res = subprocess.run(
+                        [zenity_bin, "--file-selection", "--save", "--confirm-overwrite", f"--filename={save_path}", "--title=Export History JSON"],
+                        capture_output=True,
+                        text=True,
+                    )
+                    if res.returncode == 0 and res.stdout.strip():
+                        save_path = res.stdout.strip()
+                except Exception:
+                    pass
+        else:
+            chosen, _ = QFileDialog.getSaveFileName(None, "Export History JSON", save_path, "JSON Files (*.json)")
+            if chosen:
+                save_path = chosen
+
+        if save_path:
+            if not save_path.endswith(".json"):
+                save_path += ".json"
+            if self._source_model.export_history_file(save_path):
+                self.notificationEmitted.emit(f"History exported successfully: {save_path}", False)
+                return save_path
+        return ""
+
+    @Slot(result=bool)
+    def importHistoryJson(self) -> bool:
+        start_dir = self.defaultSaveDir
+        pick_path = ""
+        if sys.platform.startswith("linux"):
+            zenity_bin = shutil.which("zenity")
+            if zenity_bin:
+                try:
+                    res = subprocess.run(
+                        [zenity_bin, "--file-selection", f"--filename={start_dir}/", "--file-filter=JSON files | *.json", "--title=Import History JSON"],
+                        capture_output=True,
+                        text=True,
+                    )
+                    if res.returncode == 0 and res.stdout.strip():
+                        pick_path = res.stdout.strip()
+                except Exception:
+                    pass
+        if not pick_path:
+            chosen, _ = QFileDialog.getOpenFileName(None, "Import History JSON", start_dir, "JSON Files (*.json)")
+            pick_path = chosen
+
+        if pick_path and Path(pick_path).exists():
+            success, count = self._source_model.import_history_file(pick_path)
+            if success:
+                self.notificationEmitted.emit(f"Imported {count} downloads into history.", False)
+                return True
+            else:
+                self.notificationEmitted.emit("Failed to import history JSON (Invalid format).", True)
+        return False
 
     @Slot(str, result="QVariantMap")
     def analyzeLinksText(self, raw_text: str) -> Dict:
@@ -778,6 +921,21 @@ class AppController(QObject):
         self.settingsChanged.emit()
 
         staged_prio_map = {item["url"]: item.get("priority", "Normal") for item in self._staged_add_files}
+        staged_name_map = {
+            item["url"]: item.get("filename", "")
+            for item in self._staged_add_files
+            if item.get("filename")
+            and item.get("filename") not in ("Direct Debrid File", "Magnet Link", "File")
+            and not AllDebridClient.is_generic_filename(item.get("filename", ""))
+        }
+
+        _ctrl_logger.debug(
+            "addLinks called: count=%d | target_dir='%s' | use_alldebrid=%s | ad_enabled=%s",
+            len(links),
+            target_dir,
+            use_alldebrid,
+            self.alldebridEnabled,
+        )
 
         if use_alldebrid and self.alldebridEnabled and self._ad_client.api_key:
             direct_aria2_links: List[str] = []
@@ -785,7 +943,10 @@ class AppController(QObject):
 
             for l in links:
                 # Only route magnets, .torrent files, or explicitly supported AllDebrid hosters to AllDebridResolverWorker
-                if AllDebridClient.is_direct_cdn_link(l) or not self._ad_client.is_host_supported(l):
+                is_cdn = AllDebridClient.is_direct_cdn_link(l)
+                is_sup = self._ad_client.is_host_supported(l)
+                _ctrl_logger.debug("Link route check: url=%s | is_cdn=%s | is_supported=%s", l, is_cdn, is_sup)
+                if is_cdn or not is_sup:
                     direct_aria2_links.append(l)
                 else:
                     ad_supported_links.append(l)
@@ -793,7 +954,7 @@ class AppController(QObject):
             if direct_aria2_links:
                 _ctrl_logger.info("Fast-tracking %d direct link(s) straight to aria2c (bypassing AllDebrid).", len(direct_aria2_links))
                 for dlink in direct_aria2_links:
-                    fn = AllDebridClient.extract_url_filename(dlink)
+                    fn = staged_name_map.get(dlink) or AllDebridClient.extract_url_filename(dlink)
                     prio = staged_prio_map.get(dlink, "Normal")
                     self._enqueue_direct_aria2(dlink, target_dir, fn, priority=prio)
                 if not ad_supported_links:
@@ -861,6 +1022,17 @@ class AppController(QObject):
             self.logsChanged.emit()
             self.notificationEmitted.emit(f"Failed to enqueue link: {exc}", True)
             return False
+
+    @Property(bool, notify=settingsChanged)
+    def debugMode(self) -> bool:
+        return is_debug_enabled()
+
+    @Slot(bool)
+    def setDebugMode(self, enabled: bool) -> None:
+        self._settings.set("debug_mode", bool(enabled))
+        set_debug_mode(bool(enabled))
+        self.settingsChanged.emit()
+        self.logsChanged.emit()
 
     @Property(str, notify=logsChanged)
     def debugLogsText(self) -> str:

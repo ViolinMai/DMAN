@@ -15,6 +15,7 @@ from PySide6.QtCore import (
 from core.config import AppConfig
 from core.formatters import (
     extract_domain_from_url,
+    extract_episode_or_item_number,
     format_bytes,
     format_eta,
     format_speed,
@@ -104,6 +105,82 @@ class DownloadModel(QAbstractListModel):
         if changed:
             self._save_permanent_history()
             self.sync_items([])
+
+    def get_history_statistics(self) -> Dict[str, Any]:
+        total_downloads = len(self._permanent_history)
+        total_bytes = 0
+        finished_count = 0
+        failed_count = 0
+        yearly_map: Dict[str, Dict[str, Any]] = {}
+
+        for entry in self._permanent_history.values():
+            b = int(entry.get("rawCompletedBytes") or entry.get("rawTotalBytes") or 0)
+            total_bytes += b
+            st = entry.get("status", "")
+            if st == "complete":
+                finished_count += 1
+            elif st in ("error", "missing"):
+                failed_count += 1
+
+            ts = entry.get("updatedAt", 0)
+            year_str = str(time.localtime(ts).tm_year) if ts > 0 else str(time.localtime().tm_year)
+            if year_str not in yearly_map:
+                yearly_map[year_str] = {"year": year_str, "bytes": 0, "count": 0}
+            yearly_map[year_str]["bytes"] += b
+            yearly_map[year_str]["count"] += 1
+
+        yearly_list = []
+        max_bytes = max((v["bytes"] for v in yearly_map.values()), default=1)
+        for yr in sorted(yearly_map.keys()):
+            v = yearly_map[yr]
+            ratio = (v["bytes"] / max_bytes) if max_bytes > 0 else 0.0
+            yearly_list.append({
+                "year": yr,
+                "bytes": v["bytes"],
+                "bytesStr": format_bytes(v["bytes"]),
+                "count": v["count"],
+                "ratio": ratio,
+            })
+
+        return {
+            "totalDownloads": total_downloads,
+            "totalBytes": total_bytes,
+            "totalBytesStr": format_bytes(total_bytes),
+            "finishedCount": finished_count,
+            "failedCount": failed_count,
+            "yearlyStats": yearly_list,
+        }
+
+    def export_history_file(self, target_path: str) -> bool:
+        try:
+            payload = {
+                "version": "1.0",
+                "exportedAt": int(time.time()),
+                "downloads": self._permanent_history,
+            }
+            Path(target_path).write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
+            return True
+        except Exception:
+            return False
+
+    def import_history_file(self, source_path: str) -> Tuple[bool, int]:
+        try:
+            content = Path(source_path).read_text(encoding="utf-8")
+            data = json.loads(content)
+            downloads = data.get("downloads", {}) if isinstance(data, dict) and "downloads" in data else data
+            if not isinstance(downloads, dict):
+                return False, 0
+            count = 0
+            for gid, entry in downloads.items():
+                if isinstance(entry, dict) and entry.get("gid"):
+                    self._permanent_history[gid] = entry
+                    count += 1
+            if count > 0:
+                self._save_permanent_history()
+                self.sync_items([])
+            return True, count
+        except Exception:
+            return False, 0
 
     def roleNames(self) -> Dict[int, bytes]:
         return {
@@ -426,19 +503,31 @@ class DownloadModel(QAbstractListModel):
             packages_map[pk].append(child)
 
         # Sort packages descending: newly added or recently updated batch sits at the very top
+        def get_package_mtime(pk: str) -> float:
+            children = packages_map[pk]
+            max_ts = max((c.get("updatedAt", 0) for c in children), default=0)
+            target_dir = children[0].get("saveDir", "") if children else ""
+            if target_dir:
+                try:
+                    p = Path(target_dir)
+                    if p.exists():
+                        max_ts = max(max_ts, p.stat().st_mtime)
+                except Exception:
+                    pass
+            return max_ts
+
         sorted_pkg_keys = sorted(
             packages_map.keys(),
-            key=lambda pk: max((c.get("updatedAt", 0) for c in packages_map[pk]), default=0),
+            key=get_package_mtime,
             reverse=True,
         )
 
         new_rows: List[Dict[str, Any]] = []
         for pk in sorted_pkg_keys:
             pkg_children = packages_map[pk]
-            # Inside the package, keep natural sorting (e.g. Episode 1, 2, 3...)
             pkg_children.sort(key=lambda c: natural_sort_key(c.get("name", "")))
-            for idx_num, child_row in enumerate(pkg_children, start=1):
-                child_row["itemNumber"] = idx_num
+            for fallback_idx, child_row in enumerate(pkg_children, start=1):
+                child_row["itemNumber"] = extract_episode_or_item_number(child_row.get("name", ""), fallback_idx)
             new_rows.append(self._build_package_header(pk, pkg_children))
             new_rows.extend(pkg_children)
 

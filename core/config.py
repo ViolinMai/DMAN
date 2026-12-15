@@ -61,3 +61,7 @@ class AppConfig:
     @staticmethod
     def get_state_file() -> Path:
         return AppConfig.get_config_dir() / "downloads_history.json"
+
+    @staticmethod
+    def get_log_file() -> Path:
+        return AppConfig.get_config_dir() / "dman_debug.log"
